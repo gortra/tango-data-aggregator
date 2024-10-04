@@ -72,10 +72,12 @@ class DAData:
         -------
         tuple
         """
-        d_shape = (1, self._d_attr_obj.dim_x)
+        dim_x = self._d_attr_obj.dim_x
+        dim_y = self._d_attr_obj.dim_y
+        d_shape = (1,)
         if self._d_attr_obj.dim_y > 0:
-            d_shape = d_shape + (self._d_attr_obj.dim_y,)
-        return d_shape
+            d_shape = d_shape + (dim_y,)
+        return d_shape + (dim_x,)
 
     @property
     def data_shape_max(self):
