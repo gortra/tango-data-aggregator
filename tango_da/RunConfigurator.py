@@ -5,7 +5,12 @@ import time
 import tango
 import tango.server as ts
 
-from tango_da.config import check_experiment_name, load_config, make_assignment
+from tango_da.config import (
+    check_aggregators,
+    check_experiment_name,
+    load_config,
+    make_assignment,
+)
 from tango_da.runs import RunCounter
 
 
@@ -28,6 +33,10 @@ class RunConfigurator(ts.Device):
     green_mode = tango.GreenMode.Asyncio
 
     allowed_experiments = ts.device_property(
+        dtype=tango.DevVarStringArray,
+        mandatory=True,
+    )
+    allowed_aggregators = ts.device_property(
         dtype=tango.DevVarStringArray,
         mandatory=True,
     )
@@ -57,14 +66,23 @@ class RunConfigurator(ts.Device):
             self.set_state(tango.DevState.FAULT)
             self.set_status("allowed_experiments is empty")
             return
+        if not self._aggregator_names():
+            self.set_state(tango.DevState.FAULT)
+            self.set_status("allowed_aggregators is empty")
+            return
         self.set_state(tango.DevState.ON)
         self.set_status("idle")
 
-    def _allowed(self):
-        value = self.allowed_experiments
+    def _string_list(self, value):
         if isinstance(value, str):
             return (value,)
         return tuple(value)
+
+    def _allowed(self):
+        return self._string_list(self.allowed_experiments)
+
+    def _aggregator_names(self):
+        return self._string_list(self.allowed_aggregators)
 
     @ts.attribute(
         label="Name Experiment",
@@ -196,6 +214,7 @@ class RunConfigurator(ts.Device):
             raise RuntimeError("config_file is empty")
         try:
             groups = await asyncio.to_thread(load_config, self._config_file)
+            check_aggregators(groups, self._aggregator_names())
         except (OSError, ValueError) as err:
             self.set_state(tango.DevState.FAULT)
             self.set_status(f"load failed: {err}")

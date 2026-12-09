@@ -3,7 +3,7 @@ Continuous data acquisition using Tango-Controls
 
 ## Overview
 
-Tango Controls can deliver an attribute in two ways. A client can read it on a period, or the server can push a change event. `DataAggregator` records a chosen set of attributes either way. `RunConfigurator` is the device an operator drives. It can sit on a different host from the aggregators. Several aggregators may share a run, and each one writes only the attributes assigned to it.
+Tango Controls can deliver an attribute in two ways. A client can read it on a period, or the server can push a change event. `DataAggregator` records a chosen set of attributes either way. `RunConfigurator` is the device an operator drives. It can sit on a different host from the aggregators. One aggregator belongs to one configurator. Several configurators can run at once, each with its own aggregators, for different experiments. Several aggregators of one configurator may share a run, and each one writes only the attributes assigned to it.
 
 A run is stored as one Zarr store per aggregator:
 
@@ -34,6 +34,7 @@ Set these before the servers start.
 `RunConfigurator`:
 
 - `allowed_experiments`: names the operator is allowed to select. The experiment directory must already exist under each aggregator's root.
+- `allowed_aggregators`: device names of the data aggregators this configurator may drive. There is no default list. When the configuration file is read, every aggregator named in it has to be on this list. A device that is not is rejected, and the status names it. No run number is allocated.
 - `last_run_number`: the last allocated run. Optional, default 0, so the first run is 1. The device writes this property as it allocates runs. It survives a restart of the configurator.
 
 `DataAggregator`:
@@ -88,7 +89,7 @@ Each row is an alias, a device, an attribute, and the aggregator that records it
 - `attributes_poll` is read every poll period, from the device rather than from the Tango polling cache.
 - `attributes_push` must produce change events. The source attribute needs absolute or relative change thresholds, or the device has to push the events itself. An attribute that cannot be subscribed is named in the aggregator status and is left out of the store.
 
-The same alias may appear in more than one list. It may not appear twice in the same list. Two aggregators in one server, or on two hosts, receive only their own rows.
+The same alias may appear in more than one list. It may not appear twice in the same list. Two aggregators in one server, or on two hosts, receive only their own rows. Each of those aggregators has to be named in `allowed_aggregators`.
 
 ### What is in the store
 

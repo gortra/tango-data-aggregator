@@ -4,6 +4,7 @@ import pytest
 
 from tango_da.config import (
     Assignment,
+    check_aggregators,
     load_config,
     make_assignment,
     parse_config,
@@ -39,6 +40,20 @@ def test_fan_out_keeps_each_aggregators_rows():
     second = grouped["sys/aggregator/2"]
     assert second["attributes_poll"] == ()
     assert [item.alias for item in second["attributes_run"]] == ["state"]
+
+
+def test_config_aggregators_must_be_on_the_allowed_list():
+    grouped = parse_config(_config())
+    check_aggregators(grouped, ("sys/aggregator/1", "sys/aggregator/2"))
+    with pytest.raises(ValueError, match="rejected aggregator sys/aggregator/2"):
+        check_aggregators(grouped, ("sys/aggregator/1",))
+
+
+def test_every_rejected_aggregator_is_named():
+    grouped = parse_config(_config())
+    with pytest.raises(ValueError, match="sys/aggregator/1") as caught:
+        check_aggregators(grouped, ())
+    assert "sys/aggregator/2" in str(caught.value)
 
 
 def test_load_config_reads_the_operator_file(tmp_path):

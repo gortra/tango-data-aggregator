@@ -32,7 +32,8 @@
         "RunConfigurator": {
           "sys/configurator/1": {
             "properties": {
-              "allowed_experiments": ["demo"]
+              "allowed_experiments": ["demo"],
+              "allowed_aggregators": ["sys/aggregator/1"]
             }
           }
         }

@@ -62,6 +62,21 @@ def load_config(path: str | Path) -> dict[str, dict[str, tuple[AttributeRef, ...
     return parse_config(data)
 
 
+def check_aggregators(groups: dict, allowed) -> None:
+    """Refuse a configuration that names an aggregator outside ``allowed``.
+
+    ``groups`` is the mapping returned by :func:`parse_config`. The error
+    names every rejected device, in the order the file introduced them.
+    """
+    permitted = set(allowed)
+    rejected = [name for name in groups if name not in permitted]
+    if not rejected:
+        return
+    if len(rejected) == 1:
+        raise ValueError(f"rejected aggregator {rejected[0]}")
+    raise ValueError("rejected aggregators " + ", ".join(rejected))
+
+
 def parse_config(data: dict) -> dict[str, dict[str, tuple[AttributeRef, ...]]]:
     """Split the operator file by aggregator name.
 

@@ -43,7 +43,7 @@ The database, TangoTest, and configuration images are pinned to `linux/x86_64`, 
 
 `sys/tg_test/1` is the device the TangoTest image already registers for the instance `test`. The file turns its generator thread on (`Mthreaded_impl` = 1, `Sleep_period` = 15 ms), polls `short_scalar_ro` every 100 ms, and sets `abs_change` to 1. The polling thread then emits change events, which is what the push attribute in the run file subscribes to. The other attributes of `TangoTest` are left as the image ships them. `double_scalar` is read by the aggregator itself, on the run's poll period, so it does not need a Tango polling entry.
 
-`sys/aggregator/1` is a `DataAggregator` in the server `DataAggregator/aggregator`, with `root_directory` = `/data`. `sys/configurator/1` is a `RunConfigurator` in the server `RunConfigurator/configurator`, with `allowed_experiments` = `demo`. `last_run_number` is left unset, so the first run is 1.
+`sys/aggregator/1` is a `DataAggregator` in the server `DataAggregator/aggregator`, with `root_directory` = `/data`. `sys/configurator/1` is a `RunConfigurator` in the server `RunConfigurator/configurator`, with `allowed_experiments` = `demo` and `allowed_aggregators` = `sys/aggregator/1`. `last_run_number` is left unset, so the first run is 1.
 
 `json2tango` exits 0 when the database already matched the file and 2 when it wrote. `load-config.sh` treats both as success.
 
