@@ -1,0 +1,42 @@
+{
+  "servers": {
+    "TangoTest": {
+      "test": {
+        "TangoTest": {
+          "sys/tg_test/1": {
+            "properties": {
+              "Mthreaded_impl": ["1"],
+              "Sleep_period": ["15"],
+              "polled_attr": ["short_scalar_ro", "100"]
+            },
+            "attribute_properties": {
+              "short_scalar_ro": {"abs_change": ["1"]}
+            }
+          }
+        }
+      }
+    },
+    "DataAggregator": {
+      "aggregator": {
+        "DataAggregator": {
+          "sys/aggregator/1": {
+            "properties": {
+              "root_directory": ["/data"]
+            }
+          }
+        }
+      }
+    },
+    "RunConfigurator": {
+      "configurator": {
+        "RunConfigurator": {
+          "sys/configurator/1": {
+            "properties": {
+              "allowed_experiments": ["demo"]
+            }
+          }
+        }
+      }
+    }
+  }
+}

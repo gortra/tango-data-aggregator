@@ -1,0 +1,142 @@
+# Integration test
+
+A small Tango system that runs `RunConfigurator` and `DataAggregator` against a real database and one `TangoTest` device, then checks the Zarr store those devices wrote.
+
+The Compose project and the bridge are both named `tango-da-test`. Nothing is published on the host. Inside the bridge, `TANGO_HOST` is `tango-db:12000`. A shell on the desktop is not on that bridge, so a `TANGO_HOST` set in the shell does not reach this database.
+
+Unit tests stay outside this stack. `pytest` collects `tests/unit` only and needs no Docker.
+
+## What is running
+
+| Service | Image | Name on the bridge | Device |
+| --- | --- | --- | --- |
+| `mariadb` | `ska-tango-images-tango-db:11.8.10` | `mariadb` | MariaDB, database `tango` |
+| `tango-db` | `ska-tango-images-tango-databaseds:5.31.0` | `tango-db` | DataBaseds instance `2`, port 12000 |
+| `tangotest` | `ska-tango-images-tango-test:3.14.3` | `tangotest` | `sys/tg_test/1` |
+| `aggregator` | built here, tag `tango-da-test:latest` | `aggregator` | `sys/aggregator/1` |
+| `configurator` | same image | `configurator` | `sys/configurator/1` |
+| `client` | same image, profile `check` | short-lived | the check script |
+
+`load-config` and `prepare-data` run once and exit. `load-config` writes `tango.json` into the database with `json2tango`. `prepare-data` creates `/data/demo` on the data volume. The experiment directory has to exist before a run is opened. The configurator is not allowed to create it, and in this stack it cannot see the volume at all.
+
+The database user is `tango` / `tango`, and the MariaDB root password is `root`. Those are the catalogue defaults. MariaDB data is the volume `mariadb-data`. Recorded runs are the volume `rundata`, mounted at `/data` on the aggregator and, read-only, on the check client.
+
+Each device server publishes its own host name:
+
+```
+giop:tcp:tangotest:45450
+giop:tcp:aggregator:45450
+giop:tcp:configurator:45450
+```
+
+A client opens a device, then connects to the host and port stored for it. Those names resolve through Docker's DNS on `tango-da-test`. Jive and the check client have to be on that bridge. The device ports stay on `tangotest`, `aggregator`, and `configurator`.
+
+The database, TangoTest, and configuration images are pinned to `linux/x86_64`, which is what the SKAO images are built for. The account that runs Compose needs access to the Docker socket. It pulls the Python image from Docker Hub and the Tango images from `artefact.skao.int`.
+
+## The device image
+
+`Dockerfile` starts from the official `python:3.14.11-slim` image. That is the newest Python for which PyTango, NumPy, and numcodecs all publish wheels. `pip install` of this repository brings in PyTango, NumPy, and Zarr. `DataAggregator`, `RunConfigurator`, and `check_run.py` all use that image. Compose treats an aggregator or a configurator as healthy once `DeviceProxy.ping()` succeeds. The database and TangoTest containers keep `tango_admin` from their own SKAO images. The first `up` builds the device image. Later runs reuse the tag `tango-da-test:latest` until the source or the Dockerfile changes.
+
+## What the database is given
+
+`tango.json` is applied before the device servers start.
+
+`sys/tg_test/1` is the device the TangoTest image already registers for the instance `test`. The file turns its generator thread on (`Mthreaded_impl` = 1, `Sleep_period` = 15 ms), polls `short_scalar_ro` every 100 ms, and sets `abs_change` to 1. The polling thread then emits change events, which is what the push attribute in the run file subscribes to. The other attributes of `TangoTest` are left as the image ships them. `double_scalar` is read by the aggregator itself, on the run's poll period, so it does not need a Tango polling entry.
+
+`sys/aggregator/1` is a `DataAggregator` in the server `DataAggregator/aggregator`, with `root_directory` = `/data`. `sys/configurator/1` is a `RunConfigurator` in the server `RunConfigurator/configurator`, with `allowed_experiments` = `demo`. `last_run_number` is left unset, so the first run is 1.
+
+`json2tango` exits 0 when the database already matched the file and 2 when it wrote. `load-config.sh` treats both as success.
+
+A server that is already running does not pick up property changes. After editing `tango.json`:
+
+```sh
+docker compose up -d --force-recreate load-config
+docker compose up -d --force-recreate tangotest aggregator configurator
+```
+
+Run that from this directory, or pass `-f tests/integration/compose.yaml` from the repository root. Compose resolves the build context and the mounted files from the compose file's own directory.
+
+## The run file
+
+`run.json` is mounted into the configurator at `/config/run.json`. It is the operator file, not a Tango database file. Each row is an alias, a device, an attribute, and the aggregator that records it.
+
+| Section | Alias | Source | What the check expects |
+| --- | --- | --- | --- |
+| `attributes_run` | `label` | `sys/tg_test/1/string_scalar` | one sample, read when recording starts |
+| `attributes_poll` | `reading` | `sys/tg_test/1/double_scalar` | at least two samples |
+| `attributes_push` | `events` | `sys/tg_test/1/short_scalar_ro` | at least one change event |
+
+The alias is the group name in the store. All three rows name `sys/aggregator/1`, so one aggregator writes the whole run.
+
+## The check
+
+From the repository root:
+
+```sh
+tests/integration/run.sh
+```
+
+The script drops the Compose project and its volumes, builds the image, and waits until every health check is green. It then checks two things the devices themselves do not report: the configurator process cannot see `/data`, and the aggregator can see `/data/demo`. After that it runs the `client` service, which is behind the Compose profile `check` and does not start with a plain `up`.
+
+`check_run.py` talks to the two devices as a Tango client:
+
+1. Both devices are `ON`.
+2. `InitializeNewRun()` moves `run_number` up by one. The experiment is `demo`, the file is `/config/run.json`, and the poll period is `POLL_PERIOD` (default 1 second).
+3. `StartRecording()` reaches `RUNNING` on the configurator.
+4. It waits `RECORD_SECONDS` (default 3), then `StopRecording()` returns both devices to `ON`.
+5. The aggregator reports `file_path` = `/data/demo/run_<N>` and a store name derived from `sys/aggregator/1`. `run_size` is greater than zero.
+6. The store is Zarr. It carries `name_experiment`, `run_number`, `time_start`, and `time_stop`, with `time_stop` at or after `time_start`. The three groups above have the sample counts in the table.
+7. `InitializeNewRun()` again allocates `N+1`, creates `/data/demo/run_<N+1>`, and does not open a store there. The first store is still in place. A store is opened when recording starts.
+
+On success the script removes the stack and the volumes, so the next run starts from an empty database and an empty data volume. On failure it leaves the stack up and prints the `docker compose logs` command.
+
+`POLL_PERIOD` and `RECORD_SECONDS` belong to the client container. A longer recording, from the repository root:
+
+```sh
+POLL_PERIOD=0.5 RECORD_SECONDS=10 docker compose -f tests/integration/compose.yaml --profile check run --rm client
+```
+
+The stack has to be up already. `run.sh` does not take those variables, because it builds the `up` itself and then removes everything.
+
+## Leave the stack up
+
+`run.sh` is the automated pass. To look at the devices, start the stack and stop before the check:
+
+```sh
+docker compose -f tests/integration/compose.yaml up -d --build --wait
+```
+
+`docker compose down` keeps both volumes. The next `up` keeps `last_run_number` and the run directories. `docker compose down -v` drops the database and the recorded runs.
+
+The run directory is inside the `rundata` volume. From the repository root:
+
+```sh
+docker compose -f tests/integration/compose.yaml exec aggregator ls /data/demo
+```
+
+To drive a run from Jive, set these on `sys/configurator/1` and run the commands in order. `config_file` is the path inside the configurator container.
+
+| Attribute or command | Value |
+| --- | --- |
+| `name_experiment` | `demo` |
+| `config_file` | `/config/run.json` |
+| `polling_period` | seconds, greater than zero |
+| `InitializeNewRun()` | allocates the next number and creates `run_<N>` |
+| `StartRecording()` | opens the store and records |
+| `StopRecording()` | closes the store |
+
+`run_number` on the configurator is the last allocated number. `file_path` and `file_name` on the aggregator name the directory and the store. `run_size` is the store size in MB.
+
+## Jive
+
+Jive has to be on `tango-da-test`, with the stack already up. From this directory:
+
+```sh
+sudo ./jive.sh
+```
+
+`./jive.sh` without `sudo` works when the current user can use the Docker socket and already owns the desktop session. With `sudo`, the script still runs the container as the desktop user, so the X authority file is the one Jive can read.
+
+The script runs `ska-tango-images-tango-jive:8.1.0` on `tango-da-test` with `TANGO_HOST=tango-db:12000`, and uses this desktop's display. `DISPLAY=:0` goes through XWayland. The same image contains Astor. This stack has no Starter, so Astor cannot start or stop these servers.
+
+The devices to open are `sys/tg_test/1`, `sys/aggregator/1`, and `sys/configurator/1`.

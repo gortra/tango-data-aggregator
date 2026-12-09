@@ -1,503 +1,395 @@
 import asyncio
+import inspect
 import os
 import time
 
-import h5py
-import numpy as np
 import tango
 import tango.server as ts
 
+from tango_da.config import SECTIONS, Assignment
+from tango_da.runs import directory_nbytes, ensure_run_directory, next_deadline, store_name
+from tango_da.store import RunStore
 
-# ----------------------------------------------------------------------
-# helper methods and utility classes
-# ----------------------------------------------------------------------
+_KINDS = {
+    "attributes_run": "run_attribute",
+    "attributes_poll": "poll_attribute",
+    "attributes_push": "push_attribute",
+}
+
+
 def is_start_allowed(device):
-    if device.get_state() == tango.DevState.ON:
-        return True
-    else:
-        return False
+    return device.get_state() == tango.DevState.ON
 
 
-def is_stop_allowed(device):
-    if device.get_state() == tango.DevState.ON:
-        return True
-    else:
-        return False
+async def _wait(value):
+    if inspect.isawaitable(value):
+        return await value
+    return value
 
 
-class DAData:
-    def __init__(self, attr_id, attr_key,
-                 attr_type="run_attribute",
-                 size_buffer=None
-                 ):
-        self.attr_id = attr_id
-        self.attr_key = attr_key
-        self.attr_type = attr_type
-        self.attr_proxy = tango.AttributeProxy(attr_id)
-
-        self._event_id = None
-        if attr_type == "push_attribute":
-            self._event_id = self.attr_proxy.subscribe_event(
-                tango.EventType.CHANGE_EVENT,
-                size_buffer)
-
-        self._d_attr_obj = self.attr_proxy.read()
-
-        self.last_error = None
-
-    @property
-    def dim_x(self):
-        return self._d_attr_obj.dim_x
-
-    @property
-    def dim_y(self):
-        return self._d_attr_obj.dim_y
-
-    @property
-    def data_format(self):
-        return self._d_attr_obj.data_format.name
-
-    @property
-    def data_type(self):
-        if self._d_attr_obj.data_format.name == "SCALAR":
-            return type(self._d_attr_obj.value)
-        else:
-            return self._d_attr_obj.value.dtype
-
-    @property
-    def data_shape(self):
-        """
-
-        Returns
-        -------
-        tuple
-        """
-        dim_x = self._d_attr_obj.dim_x
-        dim_y = self._d_attr_obj.dim_y
-        d_shape = (1,)
-        if self._d_attr_obj.dim_y > 0:
-            d_shape = d_shape + (dim_y,)
-        return d_shape + (dim_x,)
-
-    @property
-    def data_shape_max(self):
-        """
-
-        Returns
-        -------
-        tuple
-        """
-        d_shape = self.data_shape
-        d_shape_max = (None,) + d_shape[1::]
-        return d_shape_max
-
-    def get_data(self):
-        """Poll newest data
-
-        Returns
-        -------
-        data_new : list of tuple
-            [(val_1, timestamp_1), .... , (val_n, timestamp_n)]
-        """
-        data_new = []
-        if self.attr_type == "push_attribute":
-            events = self.attr_proxy.get_events(self._event_id)
-            for e in events:
-                if not e.err:
-                    attr_obj = e.attr_value
-                    attr_obj.timestamp = attr_obj.time.totime()
-                    data_new.append((attr_obj.value, attr_obj.timestamp))
-        else:
-            try:
-                d_attr_obj = self.attr_proxy.read()
-                timestamp = d_attr_obj.time.totime()
-                val = d_attr_obj.value
-                data_new.append((val, timestamp))
-                self.last_error = None
-            except (tango.DevFailed, tango.ConnectionFailed) as err:
-                # ToDo: More detailed error handling
-                self.last_error = err
-            except tango.DevError:
-                # ToDo: More detailed error handling
-                pass
-
-        return data_new
-
-    def push_event(self):
-        # used in subscribe_event() callback mode
-        pass
+def _unpack(reading):
+    value = reading.value
+    if isinstance(value, tango.DevState):
+        value = str(value)
+    if value is None:
+        raise ValueError("attribute has no value")
+    return value, reading.time.totime()
 
 
-# ----------------------------------------------------------------------
-# device class
-# ----------------------------------------------------------------------
+class _Source:
+    def __init__(self, spec, kind):
+        self.spec = spec
+        self.kind = kind
+        self.proxy = None
+        self.event_id = None
+
+
 class DataAggregator(ts.Device):
     green_mode = tango.GreenMode.Asyncio
 
-    # ------------------------------------------------------------------
-    # internal variables
-    # ------------------------------------------------------------------
-    _v_init = ("Attributes", ({"init": ["", "", ""]}))
-    _var_run = _v_init
-    _var_poll = _v_init
-    _var_push = _v_init
-    _proxy_handles = []
-    _run_task = None
-
-    _name_da = ""
-    _file_number = 1
-    _file_path = ""
-    _file_name = ""
-    _file_size = 0.0
-
-    _poll_period = 3.0
-    _cycle_duration = 0.0
-    _n_buffer_current = 0
-
-    # reduce maximum buffer size in order to avoid memory problems
-    _size_buffer_stream = 1000
-
-    # ------------------------------------------------------------------
-    # class and device properties
-    # ------------------------------------------------------------------
+    root_directory = ts.device_property(dtype=str, mandatory=True)
     buffer_size = ts.device_property(dtype=int, default_value=1000)
 
-    # ------------------------------------------------------------------
-    # Init
-    # ------------------------------------------------------------------
     async def init_device(self):
         await super().init_device()
-        self.debug_stream(f'initialize device')
-        self.set_state(tango.DevState.INIT)
+        self._assignment = None
+        self._file_path = ""
+        self._file_name = ""
+        self._file_size = 0.0
+        self._poll_period = 0.0
+        self._cycle_duration = 0.0
+        self._n_buffer_current = 0
+        self._buffer_size = 1000
+        self._store = None
+        self._sources = []
+        self._discarded = []
+        self._stop = asyncio.Event()
+        self._task = None
+        self._store_path = ""
+        self._ready = False
 
-        self._name_da = self.get_name().split("/")[-1]
-        self._size_buffer_stream = self.buffer_size
-
+        try:
+            self._buffer_size = int(self.buffer_size)
+        except (TypeError, ValueError):
+            self._buffer_size = 0
+        if self._buffer_size < 1:
+            self.set_state(tango.DevState.FAULT)
+            self.set_status("buffer_size must be an integer >= 1")
+            return
+        if not self.root_directory:
+            self.set_state(tango.DevState.FAULT)
+            self.set_status("root_directory is empty")
+            return
+        self._ready = True
         self.set_state(tango.DevState.ON)
+        self.set_status("idle")
 
-    # ------------------------------------------------------------------
-    # attributes
-    # ------------------------------------------------------------------
-    @ts.pipe(label="Run Attributes")
-    async def attrs_run(self):
-        return self._var_run
+    async def delete_device(self):
+        await self._finish(timeout=10)
+        await super().delete_device()
 
-    @attrs_run.write
-    async def attrs_run(self, attrs_run):
-        self._var_run = attrs_run
+    @ts.attribute(label="Assignment", dtype=str)
+    async def assignment(self):
+        if self._assignment is None:
+            return ""
+        return self._assignment.to_json()
 
-    @ts.pipe(label="Polled Attributes")
-    async def attrs_poll(self):
-        return self._var_poll
+    @assignment.write
+    async def assignment(self, text):
+        if self.get_state() == tango.DevState.RUNNING:
+            raise RuntimeError("stop recording before changing the assignment")
+        parsed = Assignment.from_json(text)
+        path = await asyncio.to_thread(
+            ensure_run_directory,
+            self.root_directory,
+            parsed.experiment,
+            parsed.run_number,
+        )
+        self._assignment = parsed
+        self._file_path = path
+        self._file_name = store_name(self.get_name())
+        self._store_path = os.path.join(path, self._file_name)
+        self._poll_period = parsed.polling_period
+        self._file_size = 0.0
+        self.set_status(f"run {parsed.run_number} ({parsed.experiment})")
 
-    @attrs_poll.write
-    async def attrs_poll(self, attrs_poll):
-        self._var_poll = attrs_poll
-
-    @ts.pipe(label="Pushed Attributes")
-    async def attrs_push(self):
-        return self._var_push
-
-    @attrs_push.write
-    async def attrs_push(self, attrs_push):
-        self._var_push = attrs_push
-
-    @ts.attribute(
-        label="Polling period",
-        memorized=True,
-        dtype=float,
-        unit='s',
-    )
+    @ts.attribute(label="Polling period", dtype=float, unit="s")
     async def polling_period(self):
         return self._poll_period
 
-    @polling_period.write
-    async def polling_period(self, polling_period):
-        self._poll_period = polling_period
-
-    @ts.attribute(
-        label="File Path",
-        memorized=True,
-        dtype=str,
-    )
+    @ts.attribute(label="File Path", dtype=str)
     async def file_path(self):
         return self._file_path
 
-    @file_path.write
-    async def file_path(self, file_path):
-        self._file_path = file_path
-        self._file_number = 1
-
-    @ts.attribute(
-        label="File Name",
-        dtype=str,
-    )
+    @ts.attribute(label="File Name", dtype=str)
     async def file_name(self):
         return self._file_name
 
-    @ts.attribute(
-        label="File Size",
-        dtype=float,
-        unit="MB",
-        format="%3.3f",
-    )
+    @ts.attribute(label="File Size", dtype=float, unit="MB", format="%3.3f")
     async def file_size(self):
         return self._file_size
 
-    @ts.attribute(
-        label="Cycle processing time",
-        unit="ms",
-        dtype=float,
-    )
+    @ts.attribute(label="Cycle processing time", dtype=float, unit="ms")
     async def cycle_duration(self):
         return self._cycle_duration * 1000.0
 
-    @ts.attribute(
-        label="Maximum buffer load",
-        dtype=float,
-        unit="%",
-        format="%3.2f",
-    )
+    @ts.attribute(label="Maximum buffer load", dtype=float, unit="%", format="%3.2f")
     async def buffer_load(self):
-        return self._n_buffer_current / self._size_buffer_stream * 100.0
+        if self._buffer_size < 1:
+            return 0.0
+        return self._n_buffer_current / self._buffer_size * 100.0
 
-    # ------------------------------------------------------------------
-    # commands
-    # ------------------------------------------------------------------
     @ts.command(fisallowed=is_start_allowed)
     async def Start(self):
-        self.debug_stream('start measurement, ...')
-        self.set_status("starting .....")
-
-        self._run_task = set()
-        task = asyncio.create_task(self._da_thread())
-        self._run_task.add(task)
-        task.add_done_callback(self._run_task.discard)
-
+        if self._assignment is None:
+            raise RuntimeError("no assignment")
+        if self._task is not None and not self._task.done():
+            raise RuntimeError("already recording")
+        self._stop = asyncio.Event()
+        self._discarded = []
+        self._task = asyncio.create_task(self._run())
+        self._task.add_done_callback(self._on_task_done)
         self.set_state(tango.DevState.RUNNING)
+        self.set_status("starting")
 
     @ts.command()
     async def Stop(self):
-        self.debug_stream('stop measurement')
-        self.set_status("stopping .....")
+        await self._finish(timeout=30)
 
+    def _on_task_done(self, task):
+        if task.cancelled():
+            return
         try:
-            task = self._run_task.pop()
+            exc = task.exception()
+        except asyncio.CancelledError:
+            return
+        if exc is not None and self.get_state() == tango.DevState.RUNNING:
+            self.error_stream(f"recording failed: {exc}")
+            self.set_state(tango.DevState.FAULT)
+            self.set_status(f"recording failed: {exc}")
+
+    async def _finish(self, timeout):
+        task = self._task
+        if task is None:
+            if self._ready:
+                self.set_state(tango.DevState.ON)
+                self.set_status("idle")
+            return
+        if not task.done():
+            self._stop.set()
+        error = None
+        try:
+            await asyncio.wait_for(task, timeout=timeout)
+        except asyncio.TimeoutError:
             task.cancel()
-            with h5py.File(self._file_name, 'a') as f:
-                f.attrs["time_stop"] = time.time()
-            del self._proxy_handles
-            self._proxy_handles = []
-
-        except asyncio.CancelledError as err:
-            self.debug_stream(f"cancelling run-task: {err}")
-            pass
-
-        except (KeyError, AttributeError):
-            self.warn_stream("tried to cancel a non-existent task ....")
-            self._proxy_handles = []
-            pass
-
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._task = None
+            self.set_state(tango.DevState.FAULT)
+            self.set_status("stop timed out")
+            return
+        except asyncio.CancelledError:
+            error = None
+        except Exception as err:
+            error = err
+        self._task = None
         self.set_state(tango.DevState.ON)
-
-    # ------------------------------------------------------------------
-    # internal methods
-    # ------------------------------------------------------------------
-    async def _da_thread(self):
-        """
-        Main thread of data aggregator.
-
-        Note
-        ----
-        wait some time before starting the actual thread. This is necessary
-        in order to avoid timeouts on a run configurator, when using multiple
-        instances running on the same device server.
-        """
-        await asyncio.sleep(3.0)
-
-        # connect to attribute proxies
-        attr_fail = []
-        self._proxy_handles = []
-
-        for attr in self._var_run[1]:
-            tango_id = attr['value'][0] + "/" + attr['value'][1]
-            try:
-                pxy_handle = DAData(
-                    tango_id,
-                    attr['name'],
-                    attr_type="run_attribute"
-                )
-                self._proxy_handles.append(pxy_handle)
-            except tango.DevFailed:
-                attr_fail.append(tango_id)
-        self.debug_stream("created proxies for run attributes, ...")
-
-        for attr in self._var_poll[1]:
-            tango_id = attr['value'][0] + "/" + attr['value'][1]
-            try:
-                pxy_handle = DAData(
-                    tango_id,
-                    attr['name'],
-                    attr_type="poll_attribute"
-                )
-                self._proxy_handles.append(pxy_handle)
-            except tango.DevFailed:
-                attr_fail.append(tango_id)
-        self.debug_stream("created proxies for poll attributes, ...")
-
-        for attr in self._var_push[1]:
-            tango_id = attr['value'][0] + "/" + attr['value'][1]
-            try:
-                pxy_handle = DAData(
-                    tango_id,
-                    attr['name'],
-                    attr_type="push_attribute",
-                    size_buffer=self._size_buffer_stream
-                )
-                self._proxy_handles.append(pxy_handle)
-            except tango.DevFailed:
-                attr_fail.append(tango_id)
-
-        self.debug_stream("created proxies for stream attributes, ...")
-        self.set_status(f"Recording. Discard: {str(attr_fail)}")
-
-        # initialize hdf5 file
-        self._file_name = await self._init_file()
-
-        # remove run attributes
-        for p in list(self._proxy_handles):
-            if p.attr_type == "run_attribute":
-                self._proxy_handles.remove(p)
-
-        # start recording
-        while True:
-            self._file_size = os.stat(self._file_name).st_size / (1024 ** 2)
-
-            self.debug_stream("Wait...")
-            await asyncio.sleep(self._poll_period)
-            t_start = time.time()
-
-            self.debug_stream("capturing polled data...")
-            await self._store_data()
-            t_cycle = time.time() - t_start
-            self._cycle_duration = (self._cycle_duration + t_cycle) / 2.0
-            self.debug_stream(f"processed chunk in {self._cycle_duration} s")
-
-    async def _init_file(self):
-        """
-        Initialize hdf5 file and create first entries.
-
-        Returns
-        -------
-        filename : str
-        """
-        if os.path.isfile(f"{self._file_path}/{self._name_da}_{self._file_number}.h5"):
-            self._file_number += 1
-        filename = f"{self._file_path}/{self._name_da}_{self._file_number}.h5"
-        t_start = time.time()
-
-        with h5py.File(filename, 'a') as f:
-            self.info_stream(f"creating {filename}")
-
-            f.create_group(f"data_run")
-            f.create_group(f"data_recorded")
-
-            for p_handle in self._proxy_handles:
-                attr_type = {
-                    "run_attribute": "data_run",
-                    "poll_attribute": "data_recorded",
-                    "push_attribute": "data_recorded",
-                }[p_handle.attr_type]
-                group_name = f"{attr_type}/{p_handle.attr_key}"
-                f.create_group(group_name)
-                await self._create_dset(f, p_handle, group_name)
-
-            f.attrs['time_start'] = t_start
-            f.attrs['name_experiment'] = self._file_path.split("/")[-2]
-            f.attrs['poll_period'] = self._poll_period
-            f.attrs['size_buffer_stream'] = self._size_buffer_stream
-
-        return filename
-
-    async def _create_dset(self, f, p_handle, group_name):
-        if p_handle.attr_type == "run_attribute":
-            self.debug_stream("initialize run attributes ...")
-            val, tstamp = p_handle.get_data()[0]
-
-            f[group_name].create_dataset(
-                'timestamp',
-                data=tstamp
-            )
-
-            f[group_name].create_dataset(
-                'data',
-                data=val
-            )
-
+        if error is None:
+            self.set_status(self._status_text([]))
         else:
-            self.debug_stream("initialize poll and push attributes ...")
-            val, tstamp = p_handle.get_data()[0]
+            self.set_status(f"idle. Previous run failed: {error}")
 
-            f[group_name].create_dataset(
-                "timestamp",
-                (1, 1),
-                maxshape=(None, 1),
-                dtype=float
+    async def _run(self):
+        try:
+            await self._open_sources()
+            if self._stop.is_set():
+                return
+            assignment = self._assignment
+            store = RunStore(
+                self._store_path,
+                experiment=assignment.experiment,
+                run_number=assignment.run_number,
+                poll_period=assignment.polling_period,
+                buffer_size=self._buffer_size,
             )
-            f[f"{group_name}/timestamp"][0] = tstamp
+            await asyncio.to_thread(store.open)
+            self._store = store
+            if self._stop.is_set():
+                return
+            await self._write_run_attributes()
+            if self._stop.is_set():
+                return
+            self._publish_status([])
+            deadline = time.monotonic()
+            while not self._stop.is_set():
+                started = time.monotonic()
+                problems = await self._cycle()
+                elapsed = time.monotonic() - started
+                self._cycle_duration = (self._cycle_duration + elapsed) / 2.0
+                self._publish_status(problems)
+                deadline = next_deadline(deadline, self._poll_period, time.monotonic())
+                delay = deadline - time.monotonic()
+                if delay > 0 and await self._wait_stop(delay):
+                    return
+        finally:
+            await self._shutdown()
 
-            f[group_name].create_dataset(
-                "data",
-                p_handle.data_shape,
-                maxshape=p_handle.data_shape_max,
-                dtype=p_handle.data_type
-            )
-            f[f"{group_name}/data"][0] = val
+    async def _wait_stop(self, delay):
+        try:
+            await asyncio.wait_for(self._stop.wait(), timeout=delay)
+            return True
+        except asyncio.TimeoutError:
+            return False
 
-        f[group_name].attrs['attribute_id'] = p_handle.attr_id
-        f[group_name].attrs['attribute_type'] = p_handle.attr_type
-
-    async def _store_data(self):
-        with h5py.File(self._file_name, 'a') as f:
-            self.debug_stream("dumping data ....")
-            n_buffer_max = 0
-            error_dev = []
-
-            for p_handle in self._proxy_handles:
-                data_new = p_handle.get_data()
-                n_new = len(data_new)
-                if p_handle.last_error is not None:
-                    self.debug_stream(f"{p_handle.last_error}")
-                if n_new == 0:
-                    error_dev.append(p_handle.attr_key)
-                    self.debug_stream("no data captured")
+    async def _open_sources(self):
+        assignment = self._assignment
+        proxies = {}
+        sources = []
+        discarded = []
+        for section in SECTIONS:
+            kind = _KINDS[section]
+            for spec in assignment.section(section):
+                source = _Source(spec, kind)
+                try:
+                    proxy = proxies.get(spec.device)
+                    if proxy is None:
+                        proxy = await _wait(
+                            tango.get_device_proxy(
+                                spec.device, green_mode=tango.GreenMode.Asyncio
+                            )
+                        )
+                        await _wait(proxy.set_source(tango.DevSource.DEV))
+                        proxies[spec.device] = proxy
+                    source.proxy = proxy
+                    if kind == "push_attribute":
+                        source.event_id = await _wait(proxy.subscribe_event(
+                            spec.attribute,
+                            tango.EventType.CHANGE_EVENT,
+                            self._buffer_size,
+                        ))
+                except tango.DevFailed as err:
+                    self.error_stream(f"{spec.full_name}: {err}")
+                    discarded.append(spec.alias)
                     continue
-                n_buffer_max = max(n_new, n_buffer_max)
+                sources.append(source)
+        self._sources = sources
+        self._discarded = discarded
 
-                t_new = np.zeros((n_new, 1), dtype=float)
-                d_new = np.zeros(
-                    (n_new,) + p_handle.data_shape[1::],
-                    dtype=p_handle.data_type
+    async def _write_run_attributes(self):
+        pending = []
+        for source in self._sources:
+            if source.kind != "run_attribute":
+                continue
+            try:
+                reading = await _wait(source.proxy.read_attribute(source.spec.attribute))
+                value, timestamp = _unpack(reading)
+            except (tango.DevFailed, ValueError) as err:
+                self.error_stream(f"{source.spec.full_name}: {err}")
+                self._discarded.append(source.spec.alias)
+                continue
+            pending.append((source, value, timestamp))
+
+        def write_all():
+            errors = []
+            for source, value, timestamp in pending:
+                message = self._store.write_run(
+                    source.spec.alias,
+                    source.spec.full_name,
+                    value,
+                    timestamp,
                 )
+                if message:
+                    errors.append(message)
+            return errors
 
-                for i, d in zip(range(n_new), data_new):
-                    t_new[i] = d[1]
-                    d_new[i] = d[0]
+        for message in await asyncio.to_thread(write_all):
+            self.error_stream(message)
+            self._discarded.append(message.split(":", 1)[0])
 
-                group_name = f"data_recorded/{p_handle.attr_key}"
-                dset = f[f"{group_name}/timestamp"]
-                dset.resize(dset.shape[0]+n_new, axis=0)
-                dset[-n_new::] = t_new
+    async def _cycle(self):
+        problems = []
+        batches = []
+        fullest = 0
+        for source in self._sources:
+            if source.kind == "poll_attribute":
+                try:
+                    reading = await _wait(source.proxy.read_attribute(source.spec.attribute))
+                    batches.append((source, [_unpack(reading)]))
+                except (tango.DevFailed, ValueError) as err:
+                    self.debug_stream(f"{source.spec.full_name}: {err}")
+                    problems.append(source.spec.alias)
+            elif source.kind == "push_attribute" and source.event_id is not None:
+                try:
+                    events = await _wait(source.proxy.get_events(source.event_id))
+                except tango.DevFailed as err:
+                    self.debug_stream(f"{source.spec.full_name}: {err}")
+                    problems.append(source.spec.alias)
+                    continue
+                samples = []
+                for event in list(events or []):
+                    if event.err or event.attr_value is None:
+                        problems.append(source.spec.alias)
+                        continue
+                    try:
+                        samples.append(_unpack(event.attr_value))
+                    except (TypeError, ValueError) as err:
+                        self.debug_stream(f"{source.spec.full_name}: {err}")
+                        problems.append(source.spec.alias)
+                fullest = max(fullest, len(samples))
+                if samples:
+                    batches.append((source, samples))
+        self._n_buffer_current = fullest
 
-                dset = f[f"{group_name}/data"]
-                dset.resize(dset.shape[0]+n_new, axis=0)
-                dset[-n_new::] = d_new
+        def write_all():
+            errors = []
+            for source, samples in batches:
+                errors.extend(self._store.append_recorded(
+                    source.spec.alias,
+                    source.spec.full_name,
+                    source.kind,
+                    samples,
+                ))
+            return errors
 
-            self._n_buffer_current = n_buffer_max
-            status_string = "Recording ....."
-            if error_dev:
-                status_string = f"Recording. Problem occurred: {str(error_dev)}"
-            self.set_status(status_string)
+        if batches:
+            for message in await asyncio.to_thread(write_all):
+                self.error_stream(message)
+                problems.append(message.split(":", 1)[0])
+        if self._store is not None:
+            nbytes = await asyncio.to_thread(self._store.nbytes)
+            self._file_size = nbytes / (1024 ** 2)
+        return problems
+
+    async def _shutdown(self):
+        for source in self._sources:
+            if source.event_id is None or source.proxy is None:
+                continue
+            try:
+                await _wait(source.proxy.unsubscribe_event(source.event_id))
+            except tango.DevFailed as err:
+                self.error_stream(f"unsubscribe {source.spec.full_name}: {err}")
+            source.event_id = None
+        self._sources = []
+        store = self._store
+        if store is not None:
+            await asyncio.to_thread(store.close, time.time())
+            self._file_size = await asyncio.to_thread(store.nbytes) / (1024 ** 2)
+            self._store = None
+
+    def _publish_status(self, problems):
+        self.set_status(self._status_text(problems))
+
+    def _status_text(self, problems):
+        text = "recording" if self.get_state() == tango.DevState.RUNNING else "idle"
+        discarded = list(dict.fromkeys(self._discarded))
+        if discarded:
+            text += f". Discard: {discarded}"
+        current = list(dict.fromkeys(problems))
+        if current:
+            text += f". Problem: {current}"
+        return text
 
 
 if __name__ == "__main__":
