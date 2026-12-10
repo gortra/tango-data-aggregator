@@ -8,6 +8,8 @@ import tango.server as ts
 from tango_da.config import (
     check_aggregators,
     check_experiment_name,
+    configuration_document,
+    configuration_summary,
     load_config,
     make_assignment,
 )
@@ -104,6 +106,12 @@ class RunConfigurator(ts.Device):
     @ts.attribute(label="Run Number", dtype=int)
     async def run_number(self):
         return self._run_number
+
+    @ts.attribute(label="Configuration", dtype=str)
+    async def configuration(self):
+        if self._groups is None:
+            return ""
+        return configuration_document(self._groups)
 
     @ts.attribute(
         label="Config File",
@@ -221,7 +229,7 @@ class RunConfigurator(ts.Device):
             raise RuntimeError(self.get_status()) from err
         self._groups = groups
         self.set_state(tango.DevState.ON)
-        self.set_status(f"loaded config file: {self._config_file}")
+        self.set_status(configuration_summary(groups))
 
     async def _apply_config(self):
         if not self._name_experiment:

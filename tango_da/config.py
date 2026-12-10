@@ -62,6 +62,31 @@ def load_config(path: str | Path) -> dict[str, dict[str, tuple[AttributeRef, ...
     return parse_config(data)
 
 
+def configuration_document(groups: dict) -> str:
+    """JSON of the rows a successful load will hand to each aggregator."""
+    payload = {}
+    for name, sections in groups.items():
+        payload[name] = {
+            section: [item.as_row() for item in sections[section]]
+            for section in SECTIONS
+        }
+    return json.dumps(payload)
+
+
+def configuration_summary(groups: dict) -> str:
+    """One status line: each aggregator and its run, poll, and push counts."""
+    words = {
+        "attributes_run": "run",
+        "attributes_poll": "poll",
+        "attributes_push": "push",
+    }
+    parts = []
+    for name, sections in groups.items():
+        counts = ", ".join(f"{words[section]} {len(sections[section])}" for section in SECTIONS)
+        parts.append(f"{name} ({counts})")
+    return "loaded " + "; ".join(parts)
+
+
 def check_aggregators(groups: dict, allowed) -> None:
     """Refuse a configuration that names an aggregator outside ``allowed``.
 

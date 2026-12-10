@@ -62,6 +62,31 @@ def load_config(path: str | Path) -> dict[str, dict[str, tuple[AttributeRef, ...
     return parse_config(data)
 
 
+def configuration_document(groups: dict) -> str:
+    """JSON of the rows a successful load will hand to each aggregator."""
+    payload = {}
+    for name, sections in groups.items():
+        payload[name] = {
+            section: [item.as_row() for item in sections[section]]
+            for section in SECTIONS
+        }
+    return json.dumps(payload)
+
+
+def configuration_summary(groups: dict) -> str:
+    """One status line: each aggregator and its run, poll, and push counts."""
+    words = {
+        "attributes_run": "run",
+        "attributes_poll": "poll",
+        "attributes_push": "push",
+    }
+    parts = []
+    for name, sections in groups.items():
+        counts = ", ".join(f"{words[section]} {len(sections[section])}" for section in SECTIONS)
+        parts.append(f"{name} ({counts})")
+    return "loaded " + "; ".join(parts)
+
+
 def check_aggregators(groups: dict, allowed) -> None:
     """Refuse a configuration that names an aggregator outside ``allowed``.
 
@@ -86,19 +111,18 @@ def parse_config(data: dict) -> dict[str, dict[str, tuple[AttributeRef, ...]]]:
     if not isinstance(data, dict):
         raise ValueError("configuration must be a JSON object")
     grouped: dict[str, dict[str, list[AttributeRef]]] = {}
+    seen_alias: set[str] = set()
     for section in SECTIONS:
         if section not in data:
             raise ValueError(f"configuration is missing {section}")
         rows = data[section]
         if not isinstance(rows, list):
             raise ValueError(f"{section} must be a list")
-        seen: dict[str, set[str]] = {}
         for index, row in enumerate(rows):
             alias, device, attribute, aggregator = _row(row, 4, f"{section}[{index}]")
-            per_alias = seen.setdefault(aggregator, set())
-            if alias in per_alias:
-                raise ValueError(f"duplicate alias {alias!r} in {section} for {aggregator}")
-            per_alias.add(alias)
+            if alias in seen_alias:
+                raise ValueError(f"duplicate alias {alias!r}")
+            seen_alias.add(alias)
             bucket = grouped.setdefault(aggregator, {name: [] for name in SECTIONS})
             bucket[section].append(AttributeRef(alias, device, attribute))
     if not grouped:
@@ -124,6 +148,12 @@ def make_assignment(
         if not isinstance(rows, tuple):
             rows = tuple(rows)
         values[name] = rows
+    seen_alias: set[str] = set()
+    for name in SECTIONS:
+        for item in values[name]:
+            if item.alias in seen_alias:
+                raise ValueError(f"duplicate alias {item.alias!r}")
+            seen_alias.add(item.alias)
     return Assignment(
         experiment=experiment,
         run_number=run_number,

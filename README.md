@@ -63,7 +63,7 @@ Then:
 2. `StartRecording()` starts every aggregator.
 3. `StopRecording()` stops them and closes the stores.
 
-`LoadConfiguration()` and `ApplyConfiguration()` are the two halves of `InitializeNewRun()`. `ApplyConfiguration()` always allocates a new number. An empty run is not reused.
+`LoadConfiguration()` and `ApplyConfiguration()` are the two halves of `InitializeNewRun()`. `LoadConfiguration()` checks the file. On success the status names each aggregator and how many run, poll, and push rows it received. The read-only `configuration` attribute is that accepted result, as JSON, one object per aggregator. A failed load leaves the attribute as it was and reports the reason in the status. `ApplyConfiguration()` sends those rows and always allocates a new number. An empty run is not reused.
 
 If a start or a stop fails, the configurator stays in `FAULT` and the command reports the error. `StopRecording()` again, once the aggregators can be stopped, returns it to `ON`.
 

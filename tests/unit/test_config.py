@@ -5,6 +5,8 @@ import pytest
 from tango_da.config import (
     Assignment,
     check_aggregators,
+    configuration_document,
+    configuration_summary,
     load_config,
     make_assignment,
     parse_config,
@@ -54,6 +56,28 @@ def test_every_rejected_aggregator_is_named():
     with pytest.raises(ValueError, match="sys/aggregator/1") as caught:
         check_aggregators(grouped, ())
     assert "sys/aggregator/2" in str(caught.value)
+
+
+def test_configuration_document_lists_each_aggregators_rows():
+    document = json.loads(configuration_document(parse_config(_config())))
+    assert document["sys/aggregator/1"]["attributes_run"] == [
+        ["voltage", "lab-c/power_supply/1", "voltage"],
+    ]
+    assert document["sys/aggregator/1"]["attributes_poll"] == [
+        ["current", "lab-c/power_supply/1", "current"],
+    ]
+    assert document["sys/aggregator/2"]["attributes_poll"] == []
+    assert document["sys/aggregator/2"]["attributes_push"] == [
+        ["double_scalar", "sys/tg_test/2", "double_scalar"],
+    ]
+
+
+def test_configuration_summary_counts_each_section():
+    summary = configuration_summary(parse_config(_config()))
+    assert summary == (
+        "loaded sys/aggregator/1 (run 1, poll 1, push 1)"
+        "; sys/aggregator/2 (run 1, poll 0, push 1)"
+    )
 
 
 def test_load_config_reads_the_operator_file(tmp_path):
