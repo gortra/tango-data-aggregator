@@ -7,6 +7,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SECTIONS = ("attributes_run", "attributes_poll", "attributes_push")
+KINDS = {
+    "attributes_run": "run_attribute",
+    "attributes_poll": "poll_attribute",
+    "attributes_push": "push_attribute",
+}
 
 
 @dataclass(frozen=True)
