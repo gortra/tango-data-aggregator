@@ -124,7 +124,7 @@ A browser page can build this file. It is the `gui` extra from Installation, so 
 python -m tangods_data_aggregator.configui
 ```
 
-Run that on a machine that can reach the control system, with `TANGO_HOST` set the same way as any other Tango client, and open <http://127.0.0.1:8765/>. `--host` and `--port` change the bind address; the default host is `127.0.0.1`. The tree opens one level at a time. Tick the attributes you want, edit their aliases and aggregator in the selection table, and add them to the file together. Save refuses a repeated alias, and a push row whose change-event subscription fails. The path you load or save is a path on that machine, the same path you will give the configurator as `config_file`. The page does not talk to `RunConfigurator` and does not start a run.
+Run that on a machine that can reach the control system, with `TANGO_HOST` set the same way as any other Tango client, and open <http://127.0.0.1:8765/>. `--host` and `--port` change the bind address; the default host is `127.0.0.1`. The tree opens one level at a time. Tick the attributes you want, edit their aliases and aggregator in the selection table, and add them to the file together. Save refuses a repeated alias, and a push row whose change-event subscription fails. The path you load or save is a path on that machine, the same path you will give the configurator as `config_file`. With `--config-dir <directory>` the page lists the JSON files in that directory and loads and saves only there; use it whenever the page is reachable from other machines. The page marks unsaved changes and asks before it overwrites a file you did not load, or loads over unsaved changes. The page does not talk to `RunConfigurator` and does not start a run.
 
 ### What is in the store
 

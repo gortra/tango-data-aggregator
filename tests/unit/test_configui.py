@@ -50,7 +50,13 @@ class FakeDatabase:
 
     def get_device_name(self, server_name, class_name):
         self.calls.append(("get_device_name", server_name, class_name))
+        if class_name == "RunConfigurator":
+            return ["sys/configurator/1"]
         return ["sys/aggregator/2", "sys/aggregator/1"]
+
+    def get_device_property(self, name, prop):
+        self.calls.append(("get_device_property", name, prop))
+        return {"allowed_aggregators": ["sys/aggregator/1"]}
 
     def command_inout(self, command, argin=None):
         self.calls.append((command, argin))
@@ -141,8 +147,8 @@ def test_tree_and_search_do_not_open_a_device_until_it_is_expanded():
 def test_aggregators_are_the_class_list_and_exported_ones_are_marked():
     page, database, recorder = catalog()
     assert page.aggregators() == [
-        {"name": "sys/aggregator/1", "exported": True},
-        {"name": "sys/aggregator/2", "exported": False},
+        {"name": "sys/aggregator/1", "exported": True, "allowed": True},
+        {"name": "sys/aggregator/2", "exported": False, "allowed": False},
     ]
     assert ("get_device_name", "*", "DataAggregator") in database.calls
     assert recorder.opened == []
@@ -471,3 +477,133 @@ def test_rows_round_trip_into_a_file_load_config_accepts(tmp_path):
     path = tmp_path / "from_rows.json"
     save_document(path, document_from_rows(rows))
     assert load_config(path) == parse_config(document)
+
+
+def test_files_stay_in_the_config_dir(tmp_path):
+    from tangods_data_aggregator.configui import list_documents, resolve_document
+
+    assert resolve_document(tmp_path, "run") == tmp_path.resolve() / "run.json"
+    assert resolve_document(tmp_path, " demo.json ") == tmp_path.resolve() / "demo.json"
+    assert resolve_document(tmp_path, str(tmp_path / "abs.json")) == tmp_path.resolve() / "abs.json"
+    for bad in ("../run.json", "sub/run.json", "/etc/run.json", "..", ""):
+        with pytest.raises(ValueError):
+            resolve_document(tmp_path, bad)
+    assert resolve_document(None, "/somewhere/run.json").as_posix() == "/somewhere/run.json"
+
+    (tmp_path / "b.json").write_text("{}")
+    (tmp_path / "A.JSON").write_text("{}")
+    (tmp_path / "notes.txt").write_text("")
+    (tmp_path / "dir.json").mkdir()
+    assert list_documents(tmp_path) == ["A.JSON", "b.json"]
+    assert list_documents(None) == []
+
+
+def test_save_marks_clean_and_checks_a_push_row_once(tmp_path):
+    pytest.importorskip("nicegui")
+    asyncio.run(_save_flow(tmp_path))
+
+
+async def _save_flow(tmp_path):
+    from nicegui.testing import user_simulation
+
+    from tangods_data_aggregator.configui_page import Page
+
+    catalog_page, _database, _recorder = catalog()
+    checked = []
+
+    def push_problem(device, attribute):
+        checked.append((device, attribute))
+        return ""
+
+    catalog_page.push_problem = push_problem
+    holder: dict = {}
+
+    def root():
+        holder["page"] = Page(catalog_page, str(tmp_path))
+        holder["page"].mount()
+
+    async with user_simulation(root) as user:
+        await user.open("/")
+        await user.should_see("Run configuration", retries=20)
+        page = holder["page"]
+        page.selection["sys/tg_test/1/double_scalar"] = {
+            "device": "sys/tg_test/1",
+            "attribute": "double_scalar",
+            "alias": "volts",
+            "aggregator": "sys/aggregator/1",
+            "section": "attributes_push",
+            "push_problem": "",
+        }
+        await page._add()
+        assert page.dirty
+        await user.should_see("Unsaved changes")
+        page.path.value = "first"
+        await page._save()
+        assert not page.dirty
+        saved = json.loads((tmp_path / "first.json").read_text())
+        assert saved["attributes_push"] == [["volts", "sys/tg_test/1", "double_scalar", "sys/aggregator/1"]]
+        assert checked == [("sys/tg_test/1", "double_scalar")]
+        page.path.value = "../escape"
+        await page._save()
+        assert "without a directory" in page.status.text
+        assert not (tmp_path.parent / "escape.json").exists()
+
+
+def test_sample_size_and_summaries():
+    from tangods_data_aggregator.configui import file_summary, repeated_attributes, sample_bytes, size_text
+
+    assert sample_bytes("DevDouble", "SCALAR", 1, 0) == 8
+    assert sample_bytes("DevShort", "SPECTRUM", 256, 0) == 512
+    assert sample_bytes("DevUShort", "IMAGE", 1024, 1024) == 2 << 20
+    assert sample_bytes("DevString", "SCALAR", 1, 0) is None
+    assert size_text(512) == "512 B"
+    assert size_text(2 << 20) == "2.0 MB"
+    rows = [
+        {"alias": "a", "device": "d/e/1", "attribute": "x", "aggregator": "agg/1", "section": "attributes_poll"},
+        {"alias": "b", "device": "d/e/1", "attribute": "y", "aggregator": "agg/1", "section": "attributes_push"},
+        {"alias": "c", "device": "d/e/1", "attribute": "z", "aggregator": "agg/2", "section": "attributes_poll"},
+    ]
+    assert file_summary(rows) == "3 rows. agg/1: poll 1, push 1; agg/2: poll 1"
+    assert file_summary([]) == "No rows yet"
+    again = [dict(rows[0], alias="a2", section="attributes_push")]
+    assert repeated_attributes(rows, again) == ["d/e/1/x is already in the file as 'a'"]
+    assert repeated_attributes(rows[:1], rows[1:]) == []
+
+
+def test_file_table_filters_by_aggregator_and_sorts():
+    pytest.importorskip("nicegui")
+    asyncio.run(_filter_flow())
+
+
+async def _filter_flow():
+    from nicegui.testing import user_simulation
+
+    from tangods_data_aggregator.configui_page import Page
+
+    catalog_page, _database, _recorder = catalog()
+    holder: dict = {}
+
+    def root():
+        holder["page"] = Page(catalog_page)
+        holder["page"].mount()
+
+    async with user_simulation(root) as user:
+        await user.open("/")
+        await user.should_see("Run configuration", retries=20)
+        page = holder["page"]
+        page.file[:] = [
+            {"alias": "zeta", "device": "d/e/1", "attribute": "a", "aggregator": "agg/1", "section": "attributes_poll"},
+            {"alias": "alpha", "device": "d/e/1", "attribute": "b", "aggregator": "agg/2", "section": "attributes_poll"},
+            {"alias": "mid", "device": "d/e/1", "attribute": "c", "aggregator": "agg/1", "section": "attributes_push"},
+        ]
+        page._rebuild_file()
+        assert set(page.file_aggregator.options) == {"", "agg/1", "agg/2"}
+        page.file_aggregator.value = "agg/1"
+        assert [row["alias"] for _, row in page._filtered_file()] == ["zeta", "mid"]
+        page.file_sort.value = "alias"
+        assert [row["alias"] for _, row in page._filtered_file()] == ["mid", "zeta"]
+        page.file[:] = page.file[1:2]
+        page._rebuild_file()
+        assert page.file_aggregator.value == ""
+        assert len(page.file_box.default_slot.children) == 1
+        await user.should_see("1 rows. agg/2: poll 1")
