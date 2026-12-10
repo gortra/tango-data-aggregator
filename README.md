@@ -91,6 +91,8 @@ Each row is an alias, a device, an attribute, and the aggregator that records it
 
 The same alias may appear in more than one list. It may not appear twice in the same list. Two aggregators in one server, or on two hosts, receive only their own rows. Each of those aggregators has to be named in `allowed_aggregators`.
 
+A browser page can build this file. On a machine that can reach the control system, with `TANGO_HOST` set the same way as any other Tango client, run `python -m tango_da.configui` and open <http://127.0.0.1:8765/>. `--host` and `--port` change the bind address; the default host is `127.0.0.1`. The path you load or save is a path on that machine, the same path you will give the configurator as `config_file`. The page does not talk to `RunConfigurator` and does not start a run.
+
 ### What is in the store
 
 ```
