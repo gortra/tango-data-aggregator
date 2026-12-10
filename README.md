@@ -1,38 +1,40 @@
 # Tango Data Aggregator
 
-Python Tango device classes that record a chosen set of attributes for the length of a run and store the samples as Zarr.
+Tango Data Aggregator records values from a Tango control system during an experiment. You choose which values to record, start a run, and every sample is saved together with its time stamp. After the run, the recorded series can be lined up by time and analysed.
+
+```
+operator ──> RunConfigurator ──> DataAggregator(s) ──> one folder of data files per run
+```
 
 ## Tango Controls
 
-[Tango Controls](https://tango-controls.readthedocs.io/) is a distributed control system for instruments and facilities. Equipment and services show up as **devices**. A client looks up a device by name, then reads attributes, writes attributes, or calls commands.
+[Tango Controls](https://tango-controls.readthedocs.io/) is an open-source control system for scientific instruments and facilities. Every piece of equipment or software service appears as a **device** with a name such as `sys/aggregator/1`. Programs talk to a device by reading and writing its **attributes** (values such as a temperature or a camera image) and by calling its **commands**.
 
-A **device class** is the reusable definition of that behavior: the attributes, the commands, and the code behind them. A **device server** is the process that runs one or more classes. Each device in that process is one instance of a class. The instance has its own name, `domain/family/member`, and its own **properties**. The class is shared. The properties are what make one instance record one experiment and another record a different one.
+A **device class** defines what a kind of device can do. A **device server** is the program that runs one or more devices. Each device has its own settings, called **properties**, so the same class can, for example, record one experiment on one device and a different experiment on another.
 
-In a facility installation a Tango database records the servers, the device names, and the properties. Clients use a short name such as `sys/aggregator/1`. `TANGO_HOST` (usually `host:10000`) is how a process finds that database. The servers in this package are started that way. The database is part of a Tango installation, not of this package.
+A central Tango database keeps track of all servers, devices, and properties. Programs find it through the `TANGO_HOST` environment variable (usually `host:10000`). The database is part of a Tango installation and is not included in this package.
 
-## The classes in this package
+## What this package provides
 
-Tango Controls can deliver an attribute in two ways. A client can read it on a period, or the server can push a change event. `DataAggregator` records a chosen set of attributes either way. `RunConfigurator` is the device an operator drives. It can sit on a different host from the aggregators. One aggregator belongs to one configurator. Several configurators can run at once, each with its own aggregators, for different experiments. Several aggregators of one configurator may share a run, and each one writes only the attributes assigned to it.
+The package contains two device classes:
 
-A run is stored as one Zarr store per aggregator:
+- **`RunConfigurator`** is the device the operator works with. It reads a configuration file that lists what to record, numbers the runs, and starts and stops recording.
+- **`DataAggregator`** does the actual recording. It collects the chosen attributes and writes them to disk.
 
-```
-<root>/<experiment>/run_<N>/<device name>.zarr
-```
+Each aggregator belongs to one configurator, but a configurator can drive several aggregators, for example one per computer that has its own storage. Each aggregator only records the attributes assigned to it. Several configurators, each with its own aggregators, can run side by side for different experiments. The configurator and the aggregators can run on different machines.
 
-The administrator creates the experiment directory on the storage that aggregator can write. The configurator does not create it, and it does not need to see that disk. It keeps the run number, which only increases. There is no command to delete a run. Applying a configuration allocates the next number and tells each aggregator the experiment, the number, the poll period, and that aggregator's attributes. The aggregator creates `run_<N>` and, when recording starts, opens the store.
+Tango offers two ways to get a value, and the aggregator supports both:
 
-`Stop` closes the store. It does not convert the data. A file in another format can be produced afterwards, from the Zarr store.
+- **polling**: the aggregator reads the attribute at a fixed interval;
+- **push events**: the device sends a new value whenever it changes.
 
-Both device classes use asyncio. Reads and event subscriptions go through awaitable PyTango proxies, and Zarr writes run in a worker thread, so a slow sample does not stop the other devices in the same server from answering.
+There is also an optional **config page**, a small web page for building the configuration file by clicking through the devices in the control system.
 
 ## Installation
 
-Python 3.11 or newer. The package depends on PyTango, NumPy, and Zarr 3. PyTango is the Tango binding and includes the Tango client library. NumPy is the array library the stores are built on. Zarr is the format of a run store.
+You need Python 3.11 or newer and access to a Tango database (through `TANGO_HOST`). The package installs its dependencies automatically: PyTango (the Python interface to Tango), NumPy, and Zarr (the file format used for the recordings).
 
-A running configurator and its aggregators need a Tango database reachable through `TANGO_HOST`. The config page is a client of that same database. Neither the database nor Jive comes with this package.
-
-From a checkout of this repository:
+From a copy of this repository:
 
 ```bash
 python -m venv .venv
@@ -40,63 +42,56 @@ source .venv/bin/activate
 pip install .
 ```
 
-`pip install .` installs `tangods-data-aggregator` together with PyTango, NumPy, and Zarr. Use `pip install -e .` while you are changing the source, so a running server follows this checkout.
+If you plan to change the source code, use `pip install -e .` instead, so the installed package follows your changes.
 
-The config page is optional, so the device servers stay free of it:
+The config page has a few extra dependencies and is installed separately, so the device servers don't need them:
 
 ```bash
 pip install '.[gui]'
 ```
 
-Unit tests are the other extra. `pip install '.[tests]'` installs pytest. The commands are under Tests below.
+If you use conda, you can also install PyTango from conda-forge (`conda install -c conda-forge pytango`). This also gives you Jive and the other Tango tools. Then run `pip install .` in that environment.
 
-PyTango is also commonly installed from conda-forge (`conda install -c conda-forge pytango`), which is the usual way to get Jive and the other Tango tools as well. Activate that environment and run `pip install .` there.
+## Recording a run
 
-## Device properties
+### 1. Register and configure the devices
 
-Set these before the servers start.
+Register a `RunConfigurator` device and one or more `DataAggregator` devices in the Tango database (for example with Jive), and set their properties (see [Device properties](#device-properties)). In particular:
 
-`RunConfigurator`:
+- On the configurator, list the experiments it may record (`allowed_experiments`) and the aggregators it may use (`allowed_aggregators`).
+- On each aggregator, set the folder it writes into (`root_directory`).
+- Create a folder for each experiment inside each aggregator's `root_directory`. The software does not create these folders itself.
 
-- `allowed_experiments`: names the operator is allowed to select. The experiment directory must already exist under each aggregator's root.
-- `allowed_aggregators`: device names of the data aggregators this configurator may drive. There is no default list. When the configuration file is read, every aggregator named in it has to be on this list. A device that is not is rejected, and the status names it. No run number is allocated.
-- `last_run_number`: the last allocated run. Optional, default 0, so the first run is 1. The device writes this property as it allocates runs. It survives a restart of the configurator.
+### 2. Start the servers
 
-`DataAggregator`:
-
-- `root_directory`: the directory that contains the experiment directories on this host.
-- `buffer_size`: change-event queue length. Optional, default 1000. Events past this are dropped. The queue counts events, not bytes: 1000 events of a 1 MB image are 1 GB.
-- `chunk_size`: size of one chunk in MB, before compression. Optional, default 16.
-- `flush_interval`: seconds between writes of the partial chunks. Optional, default 10. A crash loses at most this much recorded data.
-
-## Usage
-
-Set `TANGO_HOST` to the database these servers are registered in. The argument is the instance name from that registration. The two servers do not have to be on the same machine.
+With `TANGO_HOST` set, start each server with the instance name you registered it under:
 
 ```bash
 python -m tangods_data_aggregator.DataAggregator <instance>
 python -m tangods_data_aggregator.RunConfigurator <instance>
 ```
 
-The operator sets three memorized attributes on the configurator:
+### 3. Choose the experiment and the configuration
 
-- `name_experiment`, which must be one of `allowed_experiments`
-- `config_file`, the JSON file below
-- `polling_period`, seconds between reads of the polled attributes
+Set three attributes on the configurator. They are remembered across restarts.
 
-Then:
+- `name_experiment`: one of the `allowed_experiments`
+- `config_file`: the path to the configuration file (see [Choosing what to record](#choosing-what-to-record))
+- `polling_period`: the time in seconds between two readings of the polled attributes
 
-1. `InitializeNewRun()` loads the file, allocates the next run number, and sends each aggregator its assignment.
-2. `StartRecording()` starts every aggregator.
-3. `StopRecording()` stops them and closes the stores.
+### 4. Run
 
-`LoadConfiguration()` and `ApplyConfiguration()` are the two halves of `InitializeNewRun()`. `LoadConfiguration()` checks the file. On success the status names each aggregator and how many run, poll, and push rows it received. The read-only `configuration` attribute is that accepted result, as JSON, one object per aggregator. A failed load leaves the attribute as it was, keeps the state `ON`, and reports the reason in the status. Fix the file and load again. `ApplyConfiguration()` sends those rows and always allocates a new number. An empty run is not reused. An apply that fails part-way also keeps `ON` and still uses its number: the aggregators that accepted the assignment have already created `run_<N>`. `StartRecording()` is refused until an apply succeeds.
+1. `InitializeNewRun()` reads the configuration file, gives the run the next number, and tells each aggregator what to record.
+2. `StartRecording()` starts all aggregators.
+3. `StopRecording()` stops them and closes the files.
 
-If a start or a stop fails, the configurator stays in `FAULT` and the command reports the error. `StopRecording()` again, once the aggregators can be stopped, returns it to `ON`.
+You can stop and start again within the same run; the new data is added to the same files. To begin a new run, call `InitializeNewRun()` again.
 
-### Configuration file
+## Choosing what to record
 
-Each row is an alias, a device, an attribute, and the aggregator that records it. The alias is the name of the group in the store. The Docker stack loads `tests/integration/run.json`:
+### The configuration file
+
+The configuration file is a JSON file with three lists. Each entry has four parts: an **alias** (the name the series gets in the recording), the **device**, the **attribute**, and the **aggregator** that records it.
 
 ```json
 {
@@ -112,47 +107,157 @@ Each row is an alias, a device, an attribute, and the aggregator that records it
 }
 ```
 
-- `attributes_run` is read once when recording starts. Use it for values that do not move during the run.
-- `attributes_poll` is read every poll period, from the device rather than from the Tango polling cache.
-- `attributes_push` must produce change events. The source attribute needs absolute or relative change thresholds, or the device has to push the events itself. An attribute that cannot be subscribed is named in the aggregator status and is left out of the store. The config page tries that subscription before it keeps a push row.
+- `attributes_run` are read once, when recording starts. Use them for settings that do not change during the run.
+- `attributes_poll` are read every polling period, directly from the device.
+- `attributes_push` are recorded whenever the device sends a change event. The attribute must be set up to send those events, either through change thresholds in its configuration or by the device itself. An attribute that cannot be subscribed to is skipped, and the aggregator's status names it.
 
-An alias appears once in the file, across every list and every aggregator. That name is how a series is found after the run. Two aggregators in one server, or on two hosts, receive only their own rows. Each of those aggregators has to be named in `allowed_aggregators`.
+Each alias may appear only once in the whole file, because it is how you find a series after the run. Every aggregator named in the file must be listed in the configurator's `allowed_aggregators`. This example is also the file used by the integration test, `tests/integration/run.json`.
 
-A browser page can build this file. It is the `gui` extra from Installation, so the device servers stay free of it:
+### The config page
+
+Instead of writing the file by hand, you can build it in your browser (requires the `gui` extra):
 
 ```bash
 python -m tangods_data_aggregator.configui
 ```
 
-Run that on a machine that can reach the control system, with `TANGO_HOST` set the same way as any other Tango client, and open <http://127.0.0.1:8765/>. `--host` and `--port` change the bind address; the default host is `127.0.0.1`. The tree opens one level at a time. Tick the attributes you want, edit their aliases and aggregator in the selection table, and add them to the file together. Save refuses a repeated alias, and a push row whose change-event subscription fails. The path you load or save is a path on that machine, the same path you will give the configurator as `config_file`. With `--config-dir <directory>` the page lists the JSON files in that directory and loads and saves only there; use it whenever the page is reachable from other machines. The page marks unsaved changes and asks before it overwrites a file you did not load, or loads over unsaved changes. The page does not talk to `RunConfigurator` and does not start a run.
+Run this on a machine that can reach the control system, with `TANGO_HOST` set, and open <http://127.0.0.1:8765/>.
 
-### What is in the store
+- Browse the device tree, tick the attributes you want, adjust their aliases and aggregator, and add them to the file.
+- The page checks that aliases are unique, and that push attributes really send change events, before it lets you save.
+- It marks unsaved changes and asks before overwriting a file or discarding your edits.
+- File paths refer to the machine running the page. Use the same path as the configurator's `config_file`.
+- `--config-dir <directory>` restricts loading and saving to the JSON files in one folder. Use it whenever other people can reach the page over the network.
+- `--host` and `--port` change the address the page listens on (by default only the local machine, `127.0.0.1`).
+
+The page only edits files. It does not talk to the configurator or start a run.
+
+## What gets recorded
+
+Each aggregator writes one Zarr store per run. A Zarr store is a folder of compressed array files that can be opened from Python and other languages. The location is:
 
 ```
-data_run/<alias>/timestamp
-data_run/<alias>/data
-data_recorded/<alias>/timestamp
-data_recorded/<alias>/quality
-data_recorded/<alias>/data
+<root_directory>/<experiment>/run_<N>/<aggregator device name>.zarr
 ```
 
-`data_run/<alias>/quality` exists as well.
+Inside, every alias has its own group:
 
-`data_run` holds the run attributes, one sample each. `data_recorded` holds polled and push attributes. All arrays grow on the first axis. A scalar is `(N,)`, a spectrum is `(N, length)`, an image is `(N, height, width)`. Timestamps are the attribute's own Tango time, in Unix seconds. `quality` is the Tango attribute quality as a number: 0 valid, 2 alarm, 3 changing, 4 warning. An invalid reading has no value and is a gap. Numbers keep the attribute's Tango type: a `DevShort` is `int16`, a `DevFloat` is `float32`. An enum is stored as its integer, and its labels are in the group attribute `enum_labels`. The series stay separate so that, after the run, they can be sorted against each other by those timestamps. Strings are variable-length text. A later sample whose shape does not match the first one is skipped and named in the status. A failed poll is a gap: that cycle has no sample. A push attribute with no events in a cycle is quiet, not an error.
+```
+data_run/<alias>/       run attributes, one sample each
+data_recorded/<alias>/  polled and push attributes
+```
 
-Store attributes include `time_start`, `time_stop`, `name_experiment`, `run_number`, `poll_period`, `size_buffer_stream`, and `chunk_bytes`. Each alias group has `attribute_id` and `attribute_type`.
+Each group holds three arrays of equal length:
 
-Each chunk is one file, `chunk_size` MB of samples before compression. Zarr compresses every chunk with zstd, so the files are smaller: TangoTest spectra shrink 5 to 30 times, noisy images about 1.7 times. The aggregator keeps recorded samples in memory until they fill a chunk, then writes that chunk once. The writes run in a task of their own, beside the poll loop, so a flush does not delay the next read. Every `flush_interval` seconds, and at stop, it also writes the partial last chunk of each series, so the store can be read during a run and is never more than one interval behind. At the defaults, memory is at most about 16 MB per series. A 1000-point double spectrum at 0.5 MB/s makes about 120 files per hour. Stopping and starting again in the same run reopens the store and appends. A new store belongs to a new run number.
+- `data`: the values. One entry per sample: a single number or text, a 1D array (spectrum), or a 2D array (image).
+- `timestamp`: the time the device took the value, in seconds since 1970 (Unix time).
+- `quality`: the Tango quality of each sample: 0 valid, 2 alarm, 3 changing, 4 warning.
 
-The poll loop aims at a fixed period. If one cycle runs long, the next one starts when it can, and the aggregator does not fire a burst to catch up.
+Some details:
 
-Another point about the post-run data sorting is worth mentioning. Each timestamp is the clock of the device server that produced the attribute. With NTP on the same network, comparison between the stamps is good on the order of milliseconds.
+- Values keep their Tango type, so a `DevShort` is stored as a 16-bit integer and a `DevFloat` as a 32-bit float. Enums are stored as numbers, and their labels are kept in the group's `enum_labels` attribute.
+- If a reading fails or is invalid, there is simply no sample for it. A push attribute that does not change produces no samples, which is not an error.
+- If a sample's shape differs from the first one (for example an image of a different size), it is skipped and the aggregator's status names it.
+- The store also records information about the run: `time_start`, `time_stop`, `name_experiment`, `run_number`, `poll_period`, `size_buffer_stream`, and `chunk_bytes`. Each group records its `attribute_id` and `attribute_type`.
 
-### Aggregator attributes
+### About time stamps
 
-`file_path` is the run directory. `file_name` is the store directory name, taken from the full device name so two devices that both end in `/1` do not collide. `file_size` is the store size in MB, updated after each flush. `pending_size` is the recorded data in MB that is still in memory, uncompressed, so it can exceed what a flush then adds to `file_size`. `cycle_duration` is the smoothed time in ms to read and buffer one cycle. Disk writes are not part of it. `buffer_load` is how full the fullest event queue was on the last cycle, counting error events too. `polling_period` is the period from the assignment.
+The series are stored separately on purpose: after the run you combine them by sorting on their time stamps. Keep in mind that each time stamp comes from the clock of the computer running the device that produced the value. If those computers keep their clocks in sync over the network (NTP), time stamps from different machines agree to within a few milliseconds. Don't expect a finer comparison between devices on different machines than that.
 
-The configurator's `run_size` is the sum of those sizes. An aggregator that does not answer is left out. `run_duration` counts seconds since `StartRecording()` while the state is `RUNNING`. `run_number` is the last allocated number.
+### Reading a recording
+
+A store can be opened with the `zarr` package, which is installed together with this one. A dedicated tool for reading and combining recordings will follow in a later version. Until then, a short example:
+
+```python
+import numpy as np
+import zarr
+
+store = zarr.open_group("<root_directory>/<experiment>/run_1/sys_aggregator_1.zarr", mode="r")
+print(dict(store.attrs))                      # run information
+print(list(store["data_recorded"].keys()))    # recorded aliases
+
+# One series: values, time stamps and quality
+series = store["data_recorded/temperature"]
+values = series["data"][:]
+times = series["timestamp"][:]
+quality = series["quality"][:]
+
+# Two series combined into one time-ordered sequence
+t_a = store["data_recorded/temperature/timestamp"][:]
+t_b = store["data_recorded/pressure/timestamp"][:]
+times = np.concatenate([t_a, t_b])
+names = np.array(["temperature"] * len(t_a) + ["pressure"] * len(t_b))
+order = np.argsort(times)
+for t, name in zip(times[order], names[order]):
+    print(f"{t:.3f}  {name}")
+```
+
+## Reference
+
+### Device properties
+
+Set these in the Tango database before starting the servers.
+
+**`RunConfigurator`**
+
+| Property | Default | Meaning |
+|---|---|---|
+| `allowed_experiments` | – | Experiments the operator may choose. Each needs an existing folder in every aggregator's `root_directory`. |
+| `allowed_aggregators` | – | Aggregators this configurator may use. A configuration file naming any other aggregator is rejected. |
+| `last_run_number` | 0 | The last run number given out. The device updates it itself, so numbering continues after a restart. The first run is 1. |
+
+**`DataAggregator`**
+
+| Property | Default | Meaning |
+|---|---|---|
+| `root_directory` | – | Folder on this machine that contains the experiment folders. |
+| `buffer_size` | 1000 | How many push events per attribute can wait to be recorded. Further events are dropped. This counts events, not bytes: 1000 events of a 1 MB image use 1 GB of memory. |
+| `chunk_size` | 16 | Size in MB of each data file, before compression. |
+| `flush_interval` | 10 | Seconds between saves of the data still in memory. If the server crashes, at most this much data is lost. |
+
+### Status attributes
+
+**`DataAggregator`**
+
+- `file_path`: the run folder. `file_name`: the store's folder name, built from the full device name so that two aggregators ending in `/1` don't collide.
+- `file_size`: size of the store on disk in MB, updated after each save.
+- `pending_size`: recorded data in MB still waiting in memory. It is measured before compression, so it can be larger than what the next save adds to `file_size`.
+- `cycle_duration`: average time in ms to collect one round of values (writing to disk is not included).
+- `buffer_load`: how full the fullest push-event queue was in the last round.
+- `polling_period`: the polling period of the current run.
+
+**`RunConfigurator`**
+
+- `run_size`: the sum of the aggregators' file and pending sizes. Aggregators that don't respond are left out.
+- `run_duration`: seconds since `StartRecording()` while recording.
+- `run_number`: the last run number given out.
+- `configuration`: the accepted configuration, as JSON, one entry per aggregator.
+
+### Step by step, and when something goes wrong
+
+`InitializeNewRun()` is a shortcut for two commands, which you can also call yourself:
+
+- `LoadConfiguration()` checks the file. If it is valid, the status lists each aggregator with how many run, poll, and push attributes it got, and `configuration` shows the result. If not, the status explains why, and nothing changes. Fix the file and load it again.
+- `ApplyConfiguration()` gives the run a new number and sends each aggregator its part. Each aggregator then creates its `run_<N>` folder. A new number is used every time, even if the previous run recorded nothing.
+
+If applying fails for some aggregators, the run number is still used up, since the others have already created their folders. Fix the problem and apply again. `StartRecording()` is only possible after a successful apply.
+
+If starting or stopping fails, the configurator goes into the `FAULT` state and reports the error. Once the aggregators can be reached again, call `StopRecording()` to return to `ON`.
+
+Runs are never deleted by the software, and run numbers only go up.
+
+## How storage works
+
+This section is for readers interested in the internals.
+
+- Both device classes are built on Python's asyncio. Reading values and writing files happen in parallel, so one slow device does not hold up the others.
+- The aggregator keeps recorded samples in memory until they fill a chunk of `chunk_size` MB, then writes that chunk as one compressed file (Zarr uses zstd compression). TangoTest spectra shrink 5 to 30 times; noisy images about 1.7 times.
+- Writing happens in a separate background task, so saving never delays the next reading.
+- Every `flush_interval` seconds, and when recording stops, the incomplete last chunk of each series is saved as well. The store can therefore be opened during a run and is never more than one interval behind.
+- With the default settings, each series uses at most about 16 MB of memory. As an example, a 1000-point spectrum of doubles recorded at 0.5 MB/s produces about 120 files per hour.
+- Polled attributes are read directly from the device, not from Tango's polling cache.
+- The polling loop aims at a fixed period. If one round takes too long, the next one starts as soon as possible, without trying to catch up with a burst of extra readings.
+- Stopping closes the store but does not convert it. Other file formats can be produced afterwards from the Zarr store.
 
 ## Tests
 
@@ -163,20 +268,18 @@ pip install '.[tests]'
 pytest
 ```
 
-`pytest` collects `tests/unit` only. `tests/unit/test_devices.py` starts the devices without a database, with PyTango's test contexts, and records from a small source device. The same tests run on GitHub Actions on every push.
+The unit tests in `tests/unit` start the devices without a Tango database and record from a small test device. They also run on GitHub Actions on every push. On networks with slow reverse DNS lookups (for example Docker networks behind a home router), each test server can take about 20 seconds to start instead of under one.
 
-Each of those test servers resolves the host's addresses when it starts. On a machine whose network has slow reverse DNS, for example Docker bridges behind a home router, one start takes about 20 s instead of under one.
+### Integration test (Docker)
 
-### Integration test (docker)
-
-The integration stack is a separate command, run from `tests/integration`. The Compose project and the bridge are both named `tango-da-test`. It starts a database, one TangoTest, one configurator, and one aggregator. The configurator does not see the data volume. The check records for a few seconds, opens the Zarr store, and then opens a second run.
+The integration test starts a complete small Tango system in Docker: a database, a TangoTest device, a configurator, and an aggregator. It records a few seconds of data, checks the result, and then starts a second run.
 
 ```bash
 cd tests/integration
 ./run.sh
 ```
 
-The check uses `run.json` in that directory, which records three attributes of `sys/tg_test/1`. How the stack is put together, how to leave it running, and how to open it in Jive are described in `tests/integration/README.md`.
+More details, including how to keep the system running and look at it in Jive, are in `tests/integration/README.md`.
 
 ## License
 
