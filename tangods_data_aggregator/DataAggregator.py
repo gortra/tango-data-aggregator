@@ -2,6 +2,7 @@ import asyncio
 import os
 import time
 
+import numpy as np
 import tango
 import tango.server as ts
 
@@ -9,6 +10,21 @@ from tangods_data_aggregator.config import KINDS, SECTIONS, Assignment
 from tangods_data_aggregator.devices import is_on as is_start_allowed, resolve as _wait
 from tangods_data_aggregator.runs import ensure_run_directory, next_deadline, store_name
 from tangods_data_aggregator.store import RunStore
+
+
+_DTYPES = {
+    tango.CmdArgType.DevBoolean: np.bool_,
+    tango.CmdArgType.DevUChar: np.uint8,
+    tango.CmdArgType.DevShort: np.int16,
+    tango.CmdArgType.DevUShort: np.uint16,
+    tango.CmdArgType.DevLong: np.int32,
+    tango.CmdArgType.DevULong: np.uint32,
+    tango.CmdArgType.DevLong64: np.int64,
+    tango.CmdArgType.DevULong64: np.uint64,
+    tango.CmdArgType.DevFloat: np.float32,
+    tango.CmdArgType.DevDouble: np.float64,
+    tango.CmdArgType.DevEnum: np.int16,
+}
 
 
 def _unpack(reading):
@@ -27,6 +43,7 @@ class _Source:
         self.proxy = None
         self.event_id = None
         self.labels = None
+        self.dtype = None
 
 
 class DataAggregator(ts.Device):
@@ -51,6 +68,9 @@ class DataAggregator(ts.Device):
         self._flush_interval = 10.0
         self._pending_bytes = 0
         self._store = None
+        self._writer_task = None
+        self._wake = asyncio.Event()
+        self._write_problems = []
         self._sources = []
         self._discarded = []
         self._stop = asyncio.Event()
@@ -232,14 +252,15 @@ class DataAggregator(ts.Device):
             if self._stop.is_set():
                 return
             self._publish_status([])
+            self._wake = asyncio.Event()
+            self._write_problems = []
+            self._writer_task = asyncio.create_task(self._writer(store))
             deadline = time.monotonic()
-            flushed = deadline
             while not self._stop.is_set():
                 started = time.monotonic()
                 problems = await self._cycle()
-                if started - flushed >= self._flush_interval:
-                    problems.extend(await self._flush())
-                    flushed = started
+                problems.extend(self._write_problems)
+                self._write_problems = []
                 elapsed = time.monotonic() - started
                 self._cycle_duration = (self._cycle_duration + elapsed) / 2.0
                 self._publish_status(problems)
@@ -287,20 +308,20 @@ class DataAggregator(ts.Device):
                     self.error_stream(f"{spec.full_name}: {err}")
                     discarded.append(spec.alias)
                     continue
-                source.labels = await self._enum_labels(source)
+                await self._describe(source)
                 sources.append(source)
         self._sources = sources
         self._discarded = discarded
 
-    async def _enum_labels(self, source):
+    async def _describe(self, source):
         try:
             config = await _wait(source.proxy.get_attribute_config(source.spec.attribute))
         except tango.DevFailed as err:
             self.debug_stream(f"{source.spec.full_name}: no attribute config: {err}")
-            return None
-        if config.data_type != tango.CmdArgType.DevEnum:
-            return None
-        return list(config.enum_labels) or None
+            return
+        source.dtype = _DTYPES.get(config.data_type)
+        if config.data_type == tango.CmdArgType.DevEnum:
+            source.labels = list(config.enum_labels) or None
 
     async def _write_run_attributes(self):
         pending = []
@@ -326,6 +347,7 @@ class DataAggregator(ts.Device):
                     timestamp,
                     quality,
                     source.labels,
+                    source.dtype,
                 )
                 if message:
                     errors.append(message)
@@ -385,6 +407,7 @@ class DataAggregator(ts.Device):
                     source.kind,
                     samples,
                     source.labels,
+                    source.dtype,
                 ))
             return errors
 
@@ -394,19 +417,35 @@ class DataAggregator(ts.Device):
                 problems.append(message.split(":", 1)[0])
         if self._store is not None:
             self._pending_bytes = self._store.pending_bytes()
+            if self._store.has_full_chunk():
+                self._wake.set()
         return problems
 
-    async def _flush(self):
-        store = self._store
-        if store is None:
-            return []
-        problems = []
-        for message in await asyncio.to_thread(store.flush):
-            self.error_stream(message)
-            problems.append(message.split(":", 1)[0])
-        self._pending_bytes = store.pending_bytes()
-        await self._update_file_size()
-        return problems
+    async def _writer(self, store):
+        """Write to disk beside the poll loop: full chunks as soon as they
+        exist, everything every flush_interval."""
+        next_flush = time.monotonic() + self._flush_interval
+        while not self._stop.is_set():
+            try:
+                await asyncio.wait_for(self._wake.wait(), max(0.0, next_flush - time.monotonic()))
+            except asyncio.TimeoutError:
+                pass
+            self._wake.clear()
+            if self._stop.is_set():
+                return
+            try:
+                if time.monotonic() >= next_flush:
+                    next_flush = time.monotonic() + self._flush_interval
+                    messages = await asyncio.to_thread(store.flush)
+                else:
+                    messages = await asyncio.to_thread(store.write_full)
+            except Exception as err:
+                messages = [f"store: write failed: {err}"]
+            for message in messages:
+                self.error_stream(message)
+                self._write_problems.append(message.split(":", 1)[0])
+            self._pending_bytes = store.pending_bytes()
+            await self._update_file_size()
 
     async def _update_file_size(self):
         store = self._store
@@ -423,6 +462,15 @@ class DataAggregator(ts.Device):
                 self.error_stream(f"unsubscribe {source.spec.full_name}: {err}")
             source.event_id = None
         self._sources = []
+        writer = self._writer_task
+        if writer is not None:
+            self._stop.set()
+            self._wake.set()
+            try:
+                await writer
+            except Exception as err:
+                self.error_stream(f"writer: {err}")
+            self._writer_task = None
         store = self._store
         if store is not None:
             for message in await asyncio.to_thread(store.close, time.time()):

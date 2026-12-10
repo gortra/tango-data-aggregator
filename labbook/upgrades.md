@@ -54,6 +54,14 @@ For each series, as the run grows: time per append, bytes actually written (from
 
 The remaining amplification comes from rewriting the partial chunks at each flush. It is bounded by the chunk size, and a longer `flush_interval` lowers it.
 
+### After the first deploy test
+
+On the deploy overlay `cycle_duration` was 15 to 30 ms and jumped to 150 to 250 ms on every flush. The cost was per series, not per byte: 17 near-empty spectra took 210 to 300 ms. Each series looked up its group and arrays, and each append read the partial chunk back before rewriting it. Now the array handles stay open, and the samples of the current partial chunk stay in memory, so the chunk is rewritten from its start without a read: about 95 ms for the same 17 series. The rest is Zarr's own overhead of about 2 ms per write. Zarr's async API did not help (about 90 ms). So the writes moved out of the poll loop: `append_recorded` only buffers, and a writer task calls `write_full` when a chunk is full and `flush` every `flush_interval`. The store locks between buffering and writing.
+
+`pending_size` grew past what a flush added to `file_size`. Zarr compresses each chunk with zstd. In run 5, aggregator 1 had 142 MB of samples in 5 MB on disk. Most of it was an almost uniform 251 by 251 image, about 200 times smaller. The TangoTest images compressed about 1.7 times.
+
+Integer scalars were stored as `int64`, because PyTango returns Python numbers. The aggregator now reads the Tango type from the attribute config at start, and the store casts to it.
+
 ## 2. A failed load locks the configurator
 
 A bad `config_file`, or an apply error, sets `RunConfigurator` to `FAULT`. `LoadConfiguration`, `ApplyConfiguration`, and `InitializeNewRun` are only allowed in `ON`, so the operator has to call `StopRecording` or `Init` before trying again. A load error is an operator mistake. Keep the state `ON` and put the error in the status. The README describes a failed load without mentioning `FAULT`.

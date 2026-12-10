@@ -181,8 +181,11 @@ def run(mode: str, args, base: str) -> None:
         for s, samples in batches:
             if samples:
                 store.append_recorded(s.alias, s.alias, s.kind, samples)
-        if mode == "buffered" and (cycle + 1) % flush_cycles == 0:
-            store.flush()
+        if mode == "buffered":
+            if (cycle + 1) % flush_cycles == 0:
+                store.flush()
+            elif store.has_full_chunk():
+                store.write_full()
         elapsed = time.perf_counter() - started
         totals.write_seconds += elapsed
         totals.window.append(elapsed)

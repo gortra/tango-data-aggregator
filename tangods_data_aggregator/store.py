@@ -15,10 +15,13 @@ data shape ``(N,)``. A spectrum or image keeps its own shape after that.
 Strings are variable-length text. A sample whose shape does not match the
 first one is skipped.
 
-Each chunk is one file of about ``chunk_bytes``. Recorded samples are kept in
-memory until they complete a chunk, which is then written once. ``flush``
-writes the partial last chunk of every series, so a reader sees the data and
-a crash loses only what came after the last flush. Zarr writes each file
+Each chunk is one file of about ``chunk_bytes`` before compression.
+``append_recorded`` only keeps samples in memory. ``write_full`` writes the
+chunks that are complete, and ``flush`` also writes the partial last chunk of
+every series, so a reader sees the data and a crash loses only what came
+after the last flush. The samples of a partial chunk stay in memory, so the
+next write of that chunk does not read it back. Buffering and writing may run
+in different threads; only one write runs at a time. Zarr writes each file
 under a temporary name and renames it, so a reader never sees half a chunk.
 ``data`` is written first and ``timestamp`` last. A reader stops at the
 shortest array, and a reopen trims the others to it.
@@ -29,6 +32,7 @@ attribute ``enum_labels``, indexed by that value.
 
 from __future__ import annotations
 
+import threading
 import time
 
 import numpy as np
@@ -43,15 +47,23 @@ _STRING_ITEM_BYTES = 64
 
 
 class _Series:
-    def __init__(self, shape, dtype, rows: int, stored: int):
-        self.shape = shape
-        self.dtype = dtype
-        self.rows = rows
-        self.stored = stored
+    """One recorded series: its arrays, the unwritten samples, and the
+    already written samples of the chunk that is not full yet."""
+
+    def __init__(self, data: zarr.Array, quality: zarr.Array, times: zarr.Array):
+        self.data = data
+        self.quality = quality
+        self.times = times
+        self.shape = data.shape[1:]
+        self.dtype = _STRING if _is_string(data.dtype) else data.dtype
+        self.rows = data.chunks[0]
+        self.stored = data.shape[0]
         self.values: list[np.ndarray] = []
         self.stamps: list[float] = []
         self.qualities: list[int] = []
         self.nbytes = 0
+        self.tail = ([], [], [])
+        self.reload_tail()
 
     def room(self) -> int:
         return self.rows - self.stored % self.rows
@@ -62,6 +74,18 @@ class _Series:
         qualities, self.qualities = self.qualities[:count], self.qualities[count:]
         self.nbytes = sum(_sample_bytes(value) for value in self.values)
         return values, stamps, qualities
+
+    def reload_tail(self) -> None:
+        start = self.stored - self.stored % self.rows
+        if start == self.stored:
+            self.tail = ([], [], [])
+            return
+        data = self.data[start:self.stored]
+        self.tail = (
+            [normalize(row) for row in data],
+            [float(stamp) for stamp in self.times[start:self.stored]],
+            [int(q) for q in self.quality[start:self.stored]],
+        )
 
 
 class RunStore:
@@ -83,6 +107,8 @@ class RunStore:
         self.chunk_bytes = chunk_bytes
         self._root: zarr.Group | None = None
         self._series: dict[str, _Series] = {}
+        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
 
     def open(self) -> None:
         root = zarr.open_group(self.path, mode="a", zarr_format=3)
@@ -103,7 +129,8 @@ class RunStore:
         if root is None:
             return []
         errors = self.flush()
-        root.attrs["time_stop"] = float(time_stop)
+        with self._write_lock:
+            root.attrs["time_stop"] = float(time_stop)
         root.store.close()
         self._root = None
         self._series = {}
@@ -114,7 +141,12 @@ class RunStore:
 
     def pending_bytes(self) -> int:
         """Recorded samples held in memory, not yet written."""
-        return sum(series.nbytes for series in self._series.values())
+        with self._lock:
+            return sum(series.nbytes for series in self._series.values())
+
+    def has_full_chunk(self) -> bool:
+        with self._lock:
+            return any(len(series.values) >= series.room() for series in self._series.values())
 
     def write_run(
         self,
@@ -124,20 +156,22 @@ class RunStore:
         timestamp: float,
         quality: int = 0,
         labels=None,
+        dtype=None,
     ) -> str | None:
         """Write one run attribute now. A second call for the same alias does nothing."""
         root = self._require_root()
         if _array(root, f"data_run/{alias}", "data") is not None:
             return None
         try:
-            array = normalize(value)
+            array = normalize(value, dtype)
         except (TypeError, ValueError) as err:
             return f"{alias}: {err}"
         if _is_empty(array):
             return f"{alias}: empty sample"
-        group = _descend(root, f"data_run/{alias}")
-        arrays = _create(group, array, 1, attribute_id, KINDS["attributes_run"], labels)
-        _write(*arrays, [array], [float(timestamp)], [int(quality)])
+        with self._write_lock:
+            group = _descend(root, f"data_run/{alias}")
+            arrays = _create(group, array, 1, attribute_id, KINDS["attributes_run"], labels)
+            _write(*arrays, [array], [float(timestamp)], [int(quality)])
         return None
 
     def append_recorded(
@@ -147,92 +181,128 @@ class RunStore:
         kind: str,
         samples: list,
         labels=None,
+        dtype=None,
     ) -> list[str]:
-        """Queue polled or pushed samples. Full chunks are written at once.
+        """Keep polled or pushed samples in memory until a write.
 
         A sample is ``(value, timestamp)`` or ``(value, timestamp, quality)``.
+        ``dtype`` is the attribute's own type; Python scalars are cast to it.
         """
         if kind not in (KINDS["attributes_poll"], KINDS["attributes_push"]):
             raise ValueError(f"unknown attribute kind: {kind}")
         if not samples:
             return []
         root = self._require_root()
-        series = self._series.get(alias)
         errors = []
+        accepted = []
         for sample in samples:
             value, timestamp = sample[0], sample[1]
             quality = sample[2] if len(sample) > 2 else 0
             try:
-                array = normalize(value)
+                array = normalize(value, dtype)
             except (TypeError, ValueError) as err:
                 errors.append(f"{alias}: {err}")
                 continue
             if _is_empty(array):
                 errors.append(f"{alias}: empty sample")
                 continue
-            if series is None:
-                series = self._open_series(root, alias, attribute_id, kind, array, labels)
+            accepted.append((array, float(timestamp), int(quality)))
+        if not accepted:
+            return errors
+        series = self._series.get(alias)
+        if series is None:
+            with self._write_lock:
+                series = self._open_series(root, alias, attribute_id, kind, accepted[0][0], labels)
+            with self._lock:
                 self._series[alias] = series
-            if not _compatible(array.dtype, series.dtype):
-                errors.append(f"{alias}: dtype {array.dtype} does not match {series.dtype}")
-                continue
-            if array.shape != series.shape:
-                errors.append(f"{alias}: shape {array.shape} does not match {series.shape}")
-                continue
-            series.values.append(array)
-            series.stamps.append(float(timestamp))
-            series.qualities.append(int(quality))
-            series.nbytes += _sample_bytes(array)
-            while len(series.values) >= series.room():
-                errors.extend(self._write_series(root, alias, series, series.room()))
+        with self._lock:
+            for array, timestamp, quality in accepted:
+                if not _compatible(array.dtype, series.dtype):
+                    errors.append(f"{alias}: dtype {array.dtype} does not match {series.dtype}")
+                    continue
+                if array.shape != series.shape:
+                    errors.append(f"{alias}: shape {array.shape} does not match {series.shape}")
+                    continue
+                series.values.append(array)
+                series.stamps.append(timestamp)
+                series.qualities.append(quality)
+                series.nbytes += _sample_bytes(array)
         return errors
 
+    def write_full(self) -> list[str]:
+        """Write the complete chunks of every series."""
+        return self._write_all(full_only=True)
+
     def flush(self) -> list[str]:
-        """Write every series' partial chunk."""
-        root = self._root
-        if root is None:
+        """Write everything in memory, the partial last chunks included."""
+        return self._write_all(full_only=False)
+
+    def _write_all(self, full_only: bool) -> list[str]:
+        if self._root is None:
             return []
         errors = []
-        for alias, series in self._series.items():
-            if series.values:
-                errors.extend(self._write_series(root, alias, series, len(series.values)))
+        with self._write_lock:
+            with self._lock:
+                series_items = list(self._series.items())
+            for alias, series in series_items:
+                while True:
+                    with self._lock:
+                        room = series.room()
+                        if len(series.values) >= room:
+                            batch = series.take(room)
+                        elif series.values and not full_only:
+                            batch = series.take(len(series.values))
+                        else:
+                            break
+                    errors.extend(self._write_series(alias, series, batch))
         return errors
 
     def _open_series(self, root, alias, attribute_id, kind, sample, labels) -> _Series:
         existing = _array(root, f"data_recorded/{alias}", "data")
-        if existing is not None:
-            group = root[f"data_recorded/{alias}"]
-            times = group["timestamp"]
-            if "quality" not in group:
-                quality = group.create_array(
-                    "quality", shape=(times.shape[0],), chunks=times.chunks, dtype="u1", fill_value=0,
-                )
-            else:
-                quality = group["quality"]
-            stored = min(existing.shape[0], quality.shape[0], times.shape[0])
-            for array in (existing, quality, times):
-                if array.shape[0] != stored:
-                    array.resize((stored, *array.shape[1:]))
-            if labels and "enum_labels" not in group.attrs:
-                group.attrs["enum_labels"] = list(labels)
-            dtype = _STRING if _is_string(existing.dtype) else existing.dtype
-            return _Series(existing.shape[1:], dtype, existing.chunks[0], stored)
-        rows = _chunk_rows(sample, self.chunk_bytes)
-        group = _descend(root, f"data_recorded/{alias}")
-        data, _, _ = _create(group, sample, rows, attribute_id, kind, labels)
-        return _Series(sample.shape, data.dtype, rows, 0)
-
-    def _write_series(self, root, alias, series: _Series, count: int) -> list[str]:
-        values, stamps, qualities = series.take(count)
-        if not values:
-            return []
+        if existing is None:
+            rows = _chunk_rows(sample, self.chunk_bytes)
+            group = _descend(root, f"data_recorded/{alias}")
+            return _Series(*_create(group, sample, rows, attribute_id, kind, labels))
         group = root[f"data_recorded/{alias}"]
+        times = group["timestamp"]
+        if "quality" not in group:
+            quality = group.create_array(
+                "quality", shape=(times.shape[0],), chunks=times.chunks, dtype="u1", fill_value=0,
+            )
+        else:
+            quality = group["quality"]
+        stored = min(existing.shape[0], quality.shape[0], times.shape[0])
+        for array in (existing, quality, times):
+            if array.shape[0] != stored:
+                array.resize((stored, *array.shape[1:]))
+        if labels and "enum_labels" not in group.attrs:
+            group.attrs["enum_labels"] = list(labels)
+        return _Series(existing, quality, times)
+
+    def _write_series(self, alias, series: _Series, batch) -> list[str]:
+        values, stamps, qualities = batch
+        tail_values, tail_stamps, tail_qualities = series.tail
+        start = series.stored - len(tail_values)
+        values = tail_values + values
+        stamps = tail_stamps + stamps
+        qualities = tail_qualities + qualities
+        end = start + len(values)
         try:
-            _write(group["data"], group["quality"], group["timestamp"], values, stamps, qualities)
+            # The current chunk is written whole from memory, so Zarr does not
+            # read the partial chunk back. timestamp goes last: a reader stops
+            # at the shortest array.
+            _write_block(series.data, start, end, _stack(values, series.dtype))
+            _write_block(series.quality, start, end, np.asarray(qualities, dtype=np.uint8))
+            _write_block(series.times, start, end, np.asarray(stamps, dtype=np.float64))
         except (OSError, ValueError, TypeError) as err:
-            series.stored = group["data"].shape[0]
+            stored = min(series.data.shape[0], series.quality.shape[0], series.times.shape[0])
+            with self._lock:
+                series.stored = stored
+            series.reload_tail()
             return [f"{alias}: write failed: {err}"]
-        series.stored += len(values)
+        with self._lock:
+            series.stored = end
+        series.tail = ([], [], []) if end % series.rows == 0 else (values, stamps, qualities)
         return []
 
     def _require_root(self) -> zarr.Group:
@@ -241,7 +311,16 @@ class RunStore:
         return self._root
 
 
-def normalize(value) -> np.ndarray:
+def normalize(value, dtype=None) -> np.ndarray:
+    array = _as_array(value)
+    if dtype is not None and not _is_string(array.dtype) and array.dtype != dtype:
+        source, target = array.dtype.kind, np.dtype(dtype).kind
+        if source == target or (source in "iu" and target in "iuf"):
+            array = array.astype(dtype)
+    return array
+
+
+def _as_array(value) -> np.ndarray:
     if isinstance(value, str):
         return np.asarray(value, dtype=_STRING)
     if isinstance(value, (bytes, bytearray)):
@@ -296,13 +375,23 @@ def _create(group: zarr.Group, sample: np.ndarray, rows: int, attribute_id: str,
     return data, quality, times
 
 
-def _write(data: zarr.Array, quality: zarr.Array, times: zarr.Array, values: list, stamps: list, qualities: list) -> None:
+def _stack(values: list, dtype) -> np.ndarray:
     stacked = np.stack(values, axis=0)
-    if _is_string(data.dtype):
-        stacked = stacked.astype(_STRING)
-    elif stacked.dtype != data.dtype:
-        stacked = stacked.astype(data.dtype, copy=False)
-    data.append(stacked)
+    if _is_string(dtype):
+        return stacked.astype(_STRING)
+    if stacked.dtype != dtype:
+        return stacked.astype(dtype, copy=False)
+    return stacked
+
+
+def _write_block(array: zarr.Array, start: int, end: int, block: np.ndarray) -> None:
+    if array.shape[0] < end:
+        array.resize((end, *array.shape[1:]))
+    array[start:end] = block
+
+
+def _write(data: zarr.Array, quality: zarr.Array, times: zarr.Array, values: list, stamps: list, qualities: list) -> None:
+    data.append(_stack(values, data.dtype))
     quality.append(np.asarray(qualities, dtype=np.uint8))
     times.append(np.asarray(stamps, dtype=np.float64))
 

@@ -35,6 +35,10 @@ class Source(ts.Device):
         self._level += 1.0
         return self._level
 
+    @ts.attribute(dtype=tango.DevShort)
+    async def small(self):
+        return 7
+
     @ts.attribute(dtype=Mode)
     async def mode(self):
         return Mode.ON
@@ -148,7 +152,7 @@ def test_aggregator_records_poll_push_and_run(tmp_path):
             "run_number": 1,
             "polling_period": 0.1,
             "attributes_run": [["mode", source_name, "mode"]],
-            "attributes_poll": [["level", source_name, "level"]],
+            "attributes_poll": [["level", source_name, "level"], ["small", source_name, "small"]],
             "attributes_push": [["counter", source_name, "counter"]],
         })
         aggregator.Start()
@@ -173,5 +177,7 @@ def test_aggregator_records_poll_push_and_run(tmp_path):
     assert len(level) >= 5
     assert root["data_recorded/level/timestamp"].shape == (len(level),)
     assert set(root["data_recorded/level/quality"][:].tolist()) == {0}
+    assert root["data_recorded/small/data"].dtype == "int16"
+    assert root["data_run/mode/data"].dtype == "int16"
     counter = root["data_recorded/counter/data"][:].tolist()
     assert counter[-3:] == [1, 2, 3]
