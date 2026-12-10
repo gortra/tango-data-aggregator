@@ -13,7 +13,6 @@ def _store(tmp_path, name="sys_aggregator_1.zarr"):
         poll_period=1.0,
         buffer_size=10,
         chunk_bytes=64,
-        shard_bytes=128,
     )
     store.open()
     return store
@@ -112,6 +111,94 @@ def test_empty_batch_writes_nothing(tmp_path):
     store.close(1.0)
     root = zarr.open_group(tmp_path / "sys_aggregator_1.zarr", mode="r")
     assert "data_recorded" not in root
+
+
+def _recorded(tmp_path, alias="current"):
+    root = zarr.open_group(tmp_path / "sys_aggregator_1.zarr", mode="r")
+    return root[f"data_recorded/{alias}/data"][:], root[f"data_recorded/{alias}/timestamp"][:]
+
+
+def _scalars(start, count):
+    return [(float(i), float(i)) for i in range(start, start + count)]
+
+
+def test_samples_stay_in_memory_until_flush(tmp_path):
+    store = _store(tmp_path)
+    assert store.append_recorded("current", "dev/attr", "poll_attribute", _scalars(0, 3)) == []
+    assert store.pending_bytes() == 3 * 8
+    data, stamps = _recorded(tmp_path)
+    assert data.shape == (0,) and stamps.shape == (0,)
+    assert store.flush() == []
+    assert store.pending_bytes() == 0
+    data, stamps = _recorded(tmp_path)
+    assert data.tolist() == [0.0, 1.0, 2.0]
+    assert stamps.tolist() == [0.0, 1.0, 2.0]
+    store.close(9.0)
+
+
+def test_full_chunks_are_written_without_flush(tmp_path):
+    store = _store(tmp_path)
+    store.append_recorded("current", "dev/attr", "poll_attribute", _scalars(0, 19))
+    data, _ = _recorded(tmp_path)
+    assert data.tolist() == [float(i) for i in range(16)]
+    assert store.pending_bytes() == 3 * 8
+    store.close(9.0)
+    data, stamps = _recorded(tmp_path)
+    assert data.tolist() == [float(i) for i in range(19)]
+    assert stamps.tolist() == data.tolist()
+
+
+def test_flush_then_fill_completes_the_partial_chunk(tmp_path):
+    store = _store(tmp_path)
+    store.append_recorded("current", "dev/attr", "poll_attribute", _scalars(0, 3))
+    store.flush()
+    store.append_recorded("current", "dev/attr", "poll_attribute", _scalars(3, 5))
+    assert store.pending_bytes() == 0
+    data, _ = _recorded(tmp_path)
+    assert data.tolist() == [float(i) for i in range(8)]
+    store.close(9.0)
+
+
+def test_chunk_is_one_file_of_about_chunk_bytes(tmp_path):
+    store = _store(tmp_path)
+    store.append_recorded("current", "dev/attr", "poll_attribute", _scalars(0, 24))
+    store.close(9.0)
+    root = zarr.open_group(tmp_path / "sys_aggregator_1.zarr", mode="r")
+    assert root["data_recorded/current/data"].chunks == (8,)
+    assert root["data_recorded/current/data"].shards is None
+    chunk_files = list((tmp_path / "sys_aggregator_1.zarr" / "data_recorded" / "current" / "data" / "c").iterdir())
+    assert len(chunk_files) == 3
+
+
+def test_reopen_keeps_chunk_rows_of_existing_series(tmp_path):
+    store = _store(tmp_path)
+    store.append_recorded("current", "dev/attr", "poll_attribute", _scalars(0, 3))
+    store.close(9.0)
+    again = RunStore(
+        str(tmp_path / "sys_aggregator_1.zarr"),
+        experiment="demo", run_number=1, poll_period=1.0, buffer_size=10, chunk_bytes=1024,
+    )
+    again.open()
+    again.append_recorded("current", "dev/attr", "poll_attribute", _scalars(3, 5))
+    assert again.pending_bytes() == 0
+    again.close(10.0)
+    data, _ = _recorded(tmp_path)
+    assert data.tolist() == [float(i) for i in range(8)]
+
+
+def test_reopen_trims_data_longer_than_timestamp(tmp_path):
+    store = _store(tmp_path)
+    store.append_recorded("current", "dev/attr", "poll_attribute", _scalars(0, 3))
+    store.close(9.0)
+    root = zarr.open_group(tmp_path / "sys_aggregator_1.zarr", mode="a")
+    root["data_recorded/current/data"].append(np.asarray([99.0]))
+
+    again = _store(tmp_path)
+    again.append_recorded("current", "dev/attr", "poll_attribute", _scalars(3, 1))
+    again.close(10.0)
+    data, stamps = _recorded(tmp_path)
+    assert data.tolist() == [0.0, 1.0, 2.0, 3.0]
+    assert stamps.tolist() == data.tolist()
 
 
 def test_bytes_are_stored_as_unsigned_bytes(tmp_path):

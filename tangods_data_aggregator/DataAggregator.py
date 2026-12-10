@@ -49,6 +49,8 @@ class DataAggregator(ts.Device):
 
     root_directory = ts.device_property(dtype=str, mandatory=True)
     buffer_size = ts.device_property(dtype=int, default_value=1000)
+    chunk_size = ts.device_property(dtype=float, default_value=16.0)
+    flush_interval = ts.device_property(dtype=float, default_value=10.0)
 
     async def init_device(self):
         await super().init_device()
@@ -60,6 +62,9 @@ class DataAggregator(ts.Device):
         self._cycle_duration = 0.0
         self._n_buffer_current = 0
         self._buffer_size = 1000
+        self._chunk_bytes = 16 << 20
+        self._flush_interval = 10.0
+        self._pending_bytes = 0
         self._store = None
         self._sources = []
         self._discarded = []
@@ -76,6 +81,20 @@ class DataAggregator(ts.Device):
             self.set_state(tango.DevState.FAULT)
             self.set_status("buffer_size must be an integer >= 1")
             return
+        try:
+            chunk_mb = float(self.chunk_size)
+            self._flush_interval = float(self.flush_interval)
+        except (TypeError, ValueError):
+            chunk_mb = self._flush_interval = 0.0
+        if not chunk_mb > 0:
+            self.set_state(tango.DevState.FAULT)
+            self.set_status("chunk_size must be a positive number of MB")
+            return
+        if not self._flush_interval > 0:
+            self.set_state(tango.DevState.FAULT)
+            self.set_status("flush_interval must be a positive number of seconds")
+            return
+        self._chunk_bytes = max(1, int(chunk_mb * (1 << 20)))
         if not self.root_directory:
             self.set_state(tango.DevState.FAULT)
             self.set_status("root_directory is empty")
@@ -138,6 +157,10 @@ class DataAggregator(ts.Device):
         if self._buffer_size < 1:
             return 0.0
         return self._n_buffer_current / self._buffer_size * 100.0
+
+    @ts.attribute(label="Unwritten data", dtype=float, unit="MB", format="%3.3f")
+    async def pending_size(self):
+        return self._pending_bytes / (1024 ** 2)
 
     @ts.command(fisallowed=is_start_allowed)
     async def Start(self):
@@ -213,19 +236,25 @@ class DataAggregator(ts.Device):
                 run_number=assignment.run_number,
                 poll_period=assignment.polling_period,
                 buffer_size=self._buffer_size,
+                chunk_bytes=self._chunk_bytes,
             )
             await asyncio.to_thread(store.open)
             self._store = store
             if self._stop.is_set():
                 return
             await self._write_run_attributes()
+            await self._update_file_size()
             if self._stop.is_set():
                 return
             self._publish_status([])
             deadline = time.monotonic()
+            flushed = deadline
             while not self._stop.is_set():
                 started = time.monotonic()
                 problems = await self._cycle()
+                if started - flushed >= self._flush_interval:
+                    problems.extend(await self._flush())
+                    flushed = started
                 elapsed = time.monotonic() - started
                 self._cycle_duration = (self._cycle_duration + elapsed) / 2.0
                 self._publish_status(problems)
@@ -358,9 +387,25 @@ class DataAggregator(ts.Device):
                 self.error_stream(message)
                 problems.append(message.split(":", 1)[0])
         if self._store is not None:
-            nbytes = await asyncio.to_thread(self._store.nbytes)
-            self._file_size = nbytes / (1024 ** 2)
+            self._pending_bytes = self._store.pending_bytes()
         return problems
+
+    async def _flush(self):
+        store = self._store
+        if store is None:
+            return []
+        problems = []
+        for message in await asyncio.to_thread(store.flush):
+            self.error_stream(message)
+            problems.append(message.split(":", 1)[0])
+        self._pending_bytes = store.pending_bytes()
+        await self._update_file_size()
+        return problems
+
+    async def _update_file_size(self):
+        store = self._store
+        if store is not None:
+            self._file_size = await asyncio.to_thread(store.nbytes) / (1024 ** 2)
 
     async def _shutdown(self):
         for source in self._sources:
@@ -374,8 +419,10 @@ class DataAggregator(ts.Device):
         self._sources = []
         store = self._store
         if store is not None:
-            await asyncio.to_thread(store.close, time.time())
+            for message in await asyncio.to_thread(store.close, time.time()):
+                self.error_stream(message)
             self._file_size = await asyncio.to_thread(store.nbytes) / (1024 ** 2)
+            self._pending_bytes = 0
             self._store = None
 
     def _publish_status(self, problems):

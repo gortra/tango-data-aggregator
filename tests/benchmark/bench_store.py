@@ -3,9 +3,9 @@
 Feeds synthetic data to the store in the aggregator's append pattern, one
 call per series per poll cycle, and reports how the cost grows with the run.
 
-    current   RunStore as the aggregator uses it today (sharded, append per cycle)
-    buffered  prototype: no shards, whole chunks written once, partial chunk
-              flushed on a timer
+    sharded   the v3.0 write path: 1 GB shards, one append per series per cycle
+    buffered  RunStore as the aggregator uses it: no shards, whole chunks
+              written once, partial chunks flushed on a timer
 
 Usage, from the repository root:
 
@@ -76,54 +76,36 @@ def default_series() -> list[Series]:
     ]
 
 
-class BufferedStore:
-    """Prototype write path: one chunk per series in memory, written when full."""
+class ShardedStore:
+    """The v3.0 write path: sharded arrays, one append per series per cycle."""
 
-    def __init__(self, path: str, chunk_bytes: int, flush_cycles: int):
+    def __init__(self, path: str, chunk_bytes: int, shard_bytes: int):
         self.root = zarr.open_group(path, mode="w", zarr_format=3)
         self.chunk_bytes = chunk_bytes
-        self.flush_cycles = flush_cycles
-        self.arrays: dict[str, tuple[zarr.Array, zarr.Array, int]] = {}
-        self.pending: dict[str, list] = {}
-        self.cycle = 0
+        self.shard_bytes = shard_bytes
+        self.arrays: dict[str, tuple[zarr.Array, zarr.Array]] = {}
 
-    def append(self, alias: str, samples: list) -> None:
-        if not samples:
-            return
+    def append_recorded(self, alias: str, attribute_id: str, kind: str, samples: list) -> list:
         if alias not in self.arrays:
             sample = np.asarray(samples[0][0])
-            rows = max(1, self.chunk_bytes // max(1, sample.nbytes))
+            nbytes = max(1, sample.nbytes)
+            chunk_n = max(1, self.chunk_bytes // nbytes)
+            shard_n = max(chunk_n, self.shard_bytes // nbytes)
+            shard_n -= shard_n % chunk_n
             group = self.root.require_group("data_recorded").create_group(alias)
-            data = group.create_array("data", shape=(0, *sample.shape), chunks=(rows, *sample.shape), dtype=sample.dtype)
-            times = group.create_array("timestamp", shape=(0,), chunks=(rows,), dtype="f8")
-            self.arrays[alias] = (data, times, rows)
-            self.pending[alias] = []
-        self.pending[alias].extend(samples)
-        data, _, rows = self.arrays[alias]
-        stored = data.shape[0]
-        room = rows - stored % rows
-        if len(self.pending[alias]) >= room:
-            self._write(alias, room)
+            data = group.create_array(
+                "data", shape=(0, *sample.shape), dtype=sample.dtype,
+                chunks=(chunk_n, *sample.shape), shards=(shard_n, *sample.shape),
+            )
+            times = group.create_array("timestamp", shape=(0,), dtype="f8", chunks=(chunk_n,), shards=(shard_n,))
+            self.arrays[alias] = (data, times)
+        data, times = self.arrays[alias]
+        times.append(np.asarray([stamp for _, stamp in samples], dtype=np.float64))
+        data.append(np.stack([value for value, _ in samples]))
+        return []
 
-    def end_cycle(self) -> None:
-        self.cycle += 1
-        if self.cycle % self.flush_cycles == 0:
-            self.flush()
-
-    def flush(self) -> None:
-        for alias, rows in self.pending.items():
-            if rows:
-                self._write(alias, len(rows))
-
-    def _write(self, alias: str, count: int) -> None:
-        data, times, _ = self.arrays[alias]
-        batch = self.pending[alias][:count]
-        self.pending[alias] = self.pending[alias][count:]
-        data.append(np.stack([value for value, _ in batch]))
-        times.append(np.asarray([stamp for _, stamp in batch], dtype=np.float64))
-
-    def close(self) -> None:
-        self.flush()
+    def close(self, time_stop: float) -> list:
+        return []
 
 
 def bytes_written() -> int | None:
@@ -166,22 +148,22 @@ def run(mode: str, args, base: str) -> None:
     series = default_series()
     period = args.period
 
-    if mode == "current":
+    flush_cycles = max(1, round(args.flush_s / period))
+    if mode == "sharded":
+        store = ShardedStore(path, args.chunk_kb * 1024, args.shard_mb * 1024 * 1024)
+    else:
         store = RunStore(
             path,
             experiment="bench",
             run_number=1,
             poll_period=period,
             buffer_size=1000,
-            chunk_bytes=args.chunk_kb * 1024,
-            shard_bytes=args.shard_mb * 1024 * 1024,
+            chunk_bytes=args.chunk_mb * 1024 * 1024,
         )
         store.open()
-    else:
-        store = BufferedStore(path, args.chunk_mb * 1024 * 1024, max(1, round(args.flush_s / period)))
 
     print(f"\n== {mode} ==")
-    if mode == "current":
+    if mode == "sharded":
         print(f"chunk {args.chunk_kb} kB, shard {args.shard_mb} MB, period {period} s")
     else:
         print(f"chunk {args.chunk_mb} MB, flush every {args.flush_s} s, period {period} s")
@@ -196,14 +178,11 @@ def run(mode: str, args, base: str) -> None:
         batches = [(s, s.samples(t0, period, rng)) for s in series]
         totals.logical += sum(value.nbytes + 8 for _, samples in batches for value, _ in samples)
         started = time.perf_counter()
-        if mode == "current":
-            for s, samples in batches:
-                if samples:
-                    store.append_recorded(s.alias, s.alias, s.kind, samples)
-        else:
-            for s, samples in batches:
-                store.append(s.alias, samples)
-            store.end_cycle()
+        for s, samples in batches:
+            if samples:
+                store.append_recorded(s.alias, s.alias, s.kind, samples)
+        if mode == "buffered" and (cycle + 1) % flush_cycles == 0:
+            store.flush()
         elapsed = time.perf_counter() - started
         totals.write_seconds += elapsed
         totals.window.append(elapsed)
@@ -212,10 +191,7 @@ def run(mode: str, args, base: str) -> None:
             totals.window = []
 
     started = time.perf_counter()
-    if mode == "current":
-        store.close(time.time())
-    else:
-        store.close()
+    store.close(time.time())
     totals.write_seconds += time.perf_counter() - started
     written = None if start_written is None else bytes_written() - start_written
     print(f"total write time {totals.write_seconds:.1f} s for {args.seconds:.0f} s of run", end="")
@@ -238,12 +214,12 @@ def report(cycle: int, period: float, totals: Totals, start_written, path: str) 
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--mode", choices=["current", "buffered", "both"], default="both")
+    parser.add_argument("--mode", choices=["sharded", "buffered", "both"], default="both")
     parser.add_argument("--seconds", type=float, default=120, help="simulated run length (default 120)")
     parser.add_argument("--period", type=float, default=1.0, help="poll period in s (default 1)")
     parser.add_argument("--report-s", type=float, default=20, help="report interval in simulated s")
-    parser.add_argument("--chunk-kb", type=int, default=1024, help="current: chunk size in kB (default 1024)")
-    parser.add_argument("--shard-mb", type=int, default=1024, help="current: shard size in MB (default 1024)")
+    parser.add_argument("--chunk-kb", type=int, default=1024, help="sharded: chunk size in kB (default 1024)")
+    parser.add_argument("--shard-mb", type=int, default=1024, help="sharded: shard size in MB (default 1024)")
     parser.add_argument("--chunk-mb", type=int, default=16, help="buffered: chunk size in MB (default 16)")
     parser.add_argument("--flush-s", type=float, default=10, help="buffered: flush interval in s (default 10)")
     parser.add_argument("--dir", help="where the stores are written (default: a temporary directory)")
@@ -253,7 +229,7 @@ def main(argv=None) -> None:
     base = args.dir or tempfile.mkdtemp(prefix="tda-bench-")
     os.makedirs(base, exist_ok=True)
     print(f"stores under {base}")
-    modes = ["current", "buffered"] if args.mode == "both" else [args.mode]
+    modes = ["sharded", "buffered"] if args.mode == "both" else [args.mode]
     for mode in modes:
         run(mode, args, base)
     if not args.dir and not args.keep:

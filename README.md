@@ -65,7 +65,9 @@ Set these before the servers start.
 `DataAggregator`:
 
 - `root_directory`: the directory that contains the experiment directories on this host.
-- `buffer_size`: change-event queue length. Optional, default 1000. Events past this are dropped.
+- `buffer_size`: change-event queue length. Optional, default 1000. Events past this are dropped. The queue counts events, not bytes: 1000 events of a 1 MB image are 1 GB.
+- `chunk_size`: size of one chunk file in MB. Optional, default 16.
+- `flush_interval`: seconds between writes of the partial chunks. Optional, default 10. A crash loses at most this much recorded data.
 
 ## Usage
 
@@ -135,9 +137,9 @@ data_recorded/<alias>/data
 
 `data_run` holds the run attributes, one sample each. `data_recorded` holds polled and push attributes. Both arrays grow on the first axis. A scalar is `(N,)`, a spectrum is `(N, length)`, an image is `(N, height, width)`. Timestamps are the attribute's own Tango time, in Unix seconds. The series stay separate so that, after the run, they can be sorted against each other by those timestamps. Strings are variable-length text. A later sample whose shape does not match the first one is skipped and named in the status. A failed poll is a gap: that cycle has no sample. A push attribute with no events in a cycle is quiet, not an error.
 
-Store attributes include `time_start`, `time_stop`, `name_experiment`, `run_number`, `poll_period`, and `size_buffer_stream`. Each alias group has `attribute_id` and `attribute_type`.
+Store attributes include `time_start`, `time_stop`, `name_experiment`, `run_number`, `poll_period`, `size_buffer_stream`, and `chunk_bytes`. Each alias group has `attribute_id` and `attribute_type`.
 
-Zarr v3 shards the arrays, about 1 GB to a shard, so a fast scalar stream does not become one file per sample. Stopping and starting again in the same run reopens the store and appends. A new store belongs to a new run number.
+Each chunk is one file of about `chunk_size` MB. The aggregator keeps recorded samples in memory until they fill a chunk, then writes that chunk once. Every `flush_interval` seconds, and at stop, it also writes the partial last chunk of each series, so the store can be read during a run and is never more than one interval behind. At the defaults, memory is at most about 16 MB per series. A 1000-point double spectrum at 0.5 MB/s makes about 120 files per hour. Stopping and starting again in the same run reopens the store and appends. A new store belongs to a new run number.
 
 The poll loop aims at a fixed period. If one cycle runs long, the next one starts when it can, and the aggregator does not fire a burst to catch up.
 
@@ -145,7 +147,7 @@ Another point about the post-run data sorting is worth mentioning. Each timestam
 
 ### Aggregator attributes
 
-`file_path` is the run directory. `file_name` is the store directory name, taken from the full device name so two devices that both end in `/1` do not collide. `file_size` is the store size in MB. `cycle_duration` is the smoothed processing time in ms. `buffer_load` is how full the fullest event queue was on the last cycle. `polling_period` is the period from the assignment.
+`file_path` is the run directory. `file_name` is the store directory name, taken from the full device name so two devices that both end in `/1` do not collide. `file_size` is the store size in MB, updated after each flush. `pending_size` is the recorded data in MB that is still in memory. `cycle_duration` is the smoothed processing time in ms. `buffer_load` is how full the fullest event queue was on the last cycle. `polling_period` is the period from the assignment.
 
 The configurator's `run_size` is the sum of those sizes. `run_duration` counts seconds since `StartRecording()` while the state is `RUNNING`. `run_number` is the last allocated number.
 

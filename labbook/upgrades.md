@@ -1,6 +1,6 @@
 # Upgrades
 
-Review of v3.0 and the changes agreed on 10 December 2026. Nothing here is implemented yet.
+Review of v3.0 and the changes agreed on 10 December 2026. Item 1 is implemented. The others are not.
 
 ## Scope of the data rates
 
@@ -40,6 +40,19 @@ A script under `tests/benchmark/`, not collected by `pytest`, with no Tango. It 
 - a 50 by 50 image at the TangoTest rates
 
 For each series, as the run grows: time per append, bytes actually written (from `/proc/self/io`), number of files, memory. Then the same data through a buffered whole-chunk version. Run it on the disk a recording would use. The numbers set the default chunk size and flush interval.
+
+### Done
+
+`RunStore` now buffers per series and writes whole chunks without sharding. It flushes partial chunks through `flush()` and at `close()`. Zarr's local store writes each file under a `.partial` name and renames it, so no extra step is needed. `data` is written before `timestamp`, and a reopen trims the longer of the two. The aggregator has the properties `chunk_size` (MB, default 16) and `flush_interval` (s, default 10) and the attribute `pending_size`. `file_size` is now measured after each flush instead of every cycle.
+
+`python tests/benchmark/bench_store.py --seconds 120` on a laptop SSD, same data for both:
+
+| Write path | Logical | Written | Amplification | ms per cycle |
+|---|---|---|---|---|
+| v3.0, 1 MB chunks, 1 GB shards | 72.6 MB | 4113 MB | 56.6, growing with the run | 108 at the end |
+| buffered, 16 MB chunks, flush 10 s | 72.6 MB | 201 MB | 2.8, bounded | about 11 |
+
+The remaining amplification comes from rewriting the partial chunks at each flush. It is bounded by the chunk size, and a longer `flush_interval` lowers it.
 
 ## 2. A failed load locks the configurator
 
