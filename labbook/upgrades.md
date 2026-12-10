@@ -1,6 +1,6 @@
 # Upgrades
 
-Review of v3.0 and the changes agreed on 10 December 2026. Item 1 is implemented. The others are not.
+Review of v3.0 and the changes agreed on 10 December 2026. Items 1 to 7 are implemented on the branch `cursor/store-write-path-e436`. Notes on what changed are under each item.
 
 ## Scope of the data rates
 
@@ -58,9 +58,13 @@ The remaining amplification comes from rewriting the partial chunks at each flus
 
 A bad `config_file`, or an apply error, sets `RunConfigurator` to `FAULT`. `LoadConfiguration`, `ApplyConfiguration`, and `InitializeNewRun` are only allowed in `ON`, so the operator has to call `StopRecording` or `Init` before trying again. A load error is an operator mistake. Keep the state `ON` and put the error in the status. The README describes a failed load without mentioning `FAULT`.
 
+Done. A load, apply, or run-number error keeps `ON` and puts the reason in the status. A failed apply clears the aggregator list, so `StartRecording` is refused until an apply succeeds. `FAULT` is left for a start or a stop that fails, where the aggregators may be in mixed states. Device tests cover it.
+
 ## 3. Polled reads one after another
 
 `_cycle` awaits each `read_attribute` in turn. With 100 polled attributes on several hosts, a cycle is the sum of the round trips, and the samples of one cycle are spread over that time. Read them together with `asyncio.gather`.
+
+Done. Polled reads go out together through `asyncio.gather`. Push queues are local and are still read one after another.
 
 ## 4. Aggregator details
 
@@ -69,11 +73,15 @@ A bad `config_file`, or an apply error, sets `RunConfigurator` to `FAULT`. `Load
 - Attribute quality is dropped. `ATTR_INVALID` becomes a gap, which is fine. `ATTR_ALARM` and `ATTR_WARNING` are stored with no mark. Add a quality array next to `timestamp`.
 - An enum is stored as its integer. Put the labels in the group attributes.
 
+Done. `file_size` is measured after each flush (item 1). `buffer_load` counts every event that arrived, errors included. A `quality` array is stored next to `timestamp`, and `enum_labels` is a group attribute, read from the attribute config at start.
+
 ## 5. Configurator details
 
 - An apply that fails part-way still uses the run number. The aggregators that accepted the assignment have already created `run_<N>`. Say so in the README.
 - `run_size` raises when one aggregator does not answer. Skip it, or return what is known.
 - In `InitializeNewRun`, `if self.get_state() == FAULT: return` never runs. `_load_config` raises first.
+
+Done. The README describes the partial apply. `run_size` skips an aggregator that does not answer. The dead check is gone.
 
 ## 6. Structure
 
@@ -81,11 +89,15 @@ A bad `config_file`, or an apply error, sets `RunConfigurator` to `FAULT`. `Load
 - `__init__.py` imports both device classes. Importing the config module, which the config page does, loads PyTango and Zarr.
 - The section-to-kind mapping is in `DataAggregator.py`, and the same strings are checked again in `store.py`.
 
+Done in part. `is_on` and `resolve` are in `devices.py`. The section-to-kind mapping is `config.KINDS`, used by the aggregator and the store. The package still imports both device classes. A lazy `__getattr__` was tried, but importing the submodule `DataAggregator` replaces the package attribute of the same name with the module. The config page needs PyTango anyway, so only Zarr would be saved.
+
 ## 7. Tests and CI
 
 The unit tests cover config parsing, the store, and run numbering. Nothing tests the device state handling: recovery from `FAULT`, a partial apply, a stop timeout. PyTango's `DeviceTestContext` and `MultiDeviceTestContext` run both classes without a database. Item 2 should get its regression test there.
 
 No CI yet. Add a GitHub Actions job that runs `pytest` before the repository is public.
+
+Done. `tests/unit/test_devices.py` runs the configurator, a failing aggregator, and an aggregator recording from a small asyncio source device, all without a database, each in its own process. `.github/workflows/tests.yml` runs `pytest` on Python 3.11 and 3.13. On this machine a test server takes about 20 s to start, because Tango resolves every local address and the Docker bridges have slow reverse DNS.
 
 ## Order
 

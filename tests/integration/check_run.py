@@ -98,6 +98,10 @@ def check_store(path, run_number):
     polled = root["data_recorded/double_scalar"]
     require(polled.attrs["attribute_type"] == "poll_attribute", polled.attrs.get("attribute_type"))
     require(polled["data"].shape[0] >= 2, f"poll samples {polled['data'].shape[0]}")
+    require(
+        polled["quality"].shape == polled["timestamp"].shape == polled["data"].shape[:1],
+        f"poll arrays {polled['data'].shape} {polled['quality'].shape} {polled['timestamp'].shape}",
+    )
 
     pushed = root["data_recorded/short_scalar_ro"]
     require(pushed.attrs["attribute_type"] == "push_attribute", pushed.attrs.get("attribute_type"))

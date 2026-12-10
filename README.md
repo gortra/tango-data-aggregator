@@ -90,7 +90,7 @@ Then:
 2. `StartRecording()` starts every aggregator.
 3. `StopRecording()` stops them and closes the stores.
 
-`LoadConfiguration()` and `ApplyConfiguration()` are the two halves of `InitializeNewRun()`. `LoadConfiguration()` checks the file. On success the status names each aggregator and how many run, poll, and push rows it received. The read-only `configuration` attribute is that accepted result, as JSON, one object per aggregator. A failed load leaves the attribute as it was and reports the reason in the status. `ApplyConfiguration()` sends those rows and always allocates a new number. An empty run is not reused.
+`LoadConfiguration()` and `ApplyConfiguration()` are the two halves of `InitializeNewRun()`. `LoadConfiguration()` checks the file. On success the status names each aggregator and how many run, poll, and push rows it received. The read-only `configuration` attribute is that accepted result, as JSON, one object per aggregator. A failed load leaves the attribute as it was, keeps the state `ON`, and reports the reason in the status. Fix the file and load again. `ApplyConfiguration()` sends those rows and always allocates a new number. An empty run is not reused. An apply that fails part-way also keeps `ON` and still uses its number: the aggregators that accepted the assignment have already created `run_<N>`. `StartRecording()` is refused until an apply succeeds.
 
 If a start or a stop fails, the configurator stays in `FAULT` and the command reports the error. `StopRecording()` again, once the aggregators can be stopped, returns it to `ON`.
 
@@ -132,10 +132,13 @@ Run that on a machine that can reach the control system, with `TANGO_HOST` set t
 data_run/<alias>/timestamp
 data_run/<alias>/data
 data_recorded/<alias>/timestamp
+data_recorded/<alias>/quality
 data_recorded/<alias>/data
 ```
 
-`data_run` holds the run attributes, one sample each. `data_recorded` holds polled and push attributes. Both arrays grow on the first axis. A scalar is `(N,)`, a spectrum is `(N, length)`, an image is `(N, height, width)`. Timestamps are the attribute's own Tango time, in Unix seconds. The series stay separate so that, after the run, they can be sorted against each other by those timestamps. Strings are variable-length text. A later sample whose shape does not match the first one is skipped and named in the status. A failed poll is a gap: that cycle has no sample. A push attribute with no events in a cycle is quiet, not an error.
+`data_run/<alias>/quality` exists as well.
+
+`data_run` holds the run attributes, one sample each. `data_recorded` holds polled and push attributes. All arrays grow on the first axis. A scalar is `(N,)`, a spectrum is `(N, length)`, an image is `(N, height, width)`. Timestamps are the attribute's own Tango time, in Unix seconds. `quality` is the Tango attribute quality as a number: 0 valid, 2 alarm, 3 changing, 4 warning. An invalid reading has no value and is a gap. An enum is stored as its integer, and its labels are in the group attribute `enum_labels`. The series stay separate so that, after the run, they can be sorted against each other by those timestamps. Strings are variable-length text. A later sample whose shape does not match the first one is skipped and named in the status. A failed poll is a gap: that cycle has no sample. A push attribute with no events in a cycle is quiet, not an error.
 
 Store attributes include `time_start`, `time_stop`, `name_experiment`, `run_number`, `poll_period`, `size_buffer_stream`, and `chunk_bytes`. Each alias group has `attribute_id` and `attribute_type`.
 
@@ -147,9 +150,9 @@ Another point about the post-run data sorting is worth mentioning. Each timestam
 
 ### Aggregator attributes
 
-`file_path` is the run directory. `file_name` is the store directory name, taken from the full device name so two devices that both end in `/1` do not collide. `file_size` is the store size in MB, updated after each flush. `pending_size` is the recorded data in MB that is still in memory. `cycle_duration` is the smoothed processing time in ms. `buffer_load` is how full the fullest event queue was on the last cycle. `polling_period` is the period from the assignment.
+`file_path` is the run directory. `file_name` is the store directory name, taken from the full device name so two devices that both end in `/1` do not collide. `file_size` is the store size in MB, updated after each flush. `pending_size` is the recorded data in MB that is still in memory. `cycle_duration` is the smoothed processing time in ms. `buffer_load` is how full the fullest event queue was on the last cycle, counting error events too. `polling_period` is the period from the assignment.
 
-The configurator's `run_size` is the sum of those sizes. `run_duration` counts seconds since `StartRecording()` while the state is `RUNNING`. `run_number` is the last allocated number.
+The configurator's `run_size` is the sum of those sizes. An aggregator that does not answer is left out. `run_duration` counts seconds since `StartRecording()` while the state is `RUNNING`. `run_number` is the last allocated number.
 
 ## Tests
 
@@ -160,7 +163,9 @@ pip install '.[tests]'
 pytest
 ```
 
-`pytest` collects `tests/unit` only.
+`pytest` collects `tests/unit` only. `tests/unit/test_devices.py` starts the devices without a database, with PyTango's test contexts, and records from a small source device. The same tests run on GitHub Actions on every push.
+
+Each of those test servers resolves the host's addresses when it starts. On a machine whose network has slow reverse DNS, for example Docker bridges behind a home router, one start takes about 20 s instead of under one.
 
 ### Integration test (docker)
 

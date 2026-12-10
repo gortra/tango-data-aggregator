@@ -1,5 +1,4 @@
 import asyncio
-import inspect
 import time
 
 import tango
@@ -13,17 +12,8 @@ from tangods_data_aggregator.config import (
     load_config,
     make_assignment,
 )
+from tangods_data_aggregator.devices import is_on, resolve as _wait
 from tangods_data_aggregator.runs import RunCounter
-
-
-def is_on(device):
-    return device.get_state() == tango.DevState.ON
-
-
-async def _wait(value):
-    if inspect.isawaitable(value):
-        return await value
-    return value
 
 
 def _persist_run_number(device_name: str, number: int) -> None:
@@ -147,9 +137,12 @@ class RunConfigurator(ts.Device):
     @ts.attribute(label="Run size", dtype=float, unit="MB")
     async def run_size(self):
         total = 0.0
-        for proxy in self._aggregators.values():
-            reading = await _wait(proxy.read_attribute("file_size"))
-            total += float(reading.value)
+        for name, proxy in self._aggregators.items():
+            try:
+                reading = await _wait(proxy.read_attribute("file_size"))
+                total += float(reading.value)
+            except (tango.DevFailed, TypeError, ValueError) as err:
+                self.debug_stream(f"run_size skips {name}: {err}")
         return total
 
     @ts.attribute(label="Run duration", dtype=float, unit="s")
@@ -161,8 +154,6 @@ class RunConfigurator(ts.Device):
     @ts.command(fisallowed=is_on)
     async def InitializeNewRun(self):
         await self._load_config()
-        if self.get_state() == tango.DevState.FAULT:
-            return
         await self._apply_config()
 
     @ts.command(fisallowed=is_on)
@@ -224,11 +215,9 @@ class RunConfigurator(ts.Device):
             groups = await asyncio.to_thread(load_config, self._config_file)
             check_aggregators(groups, self._aggregator_names())
         except (OSError, ValueError) as err:
-            self.set_state(tango.DevState.FAULT)
             self.set_status(f"load failed: {err}")
             raise RuntimeError(self.get_status()) from err
         self._groups = groups
-        self.set_state(tango.DevState.ON)
         self.set_status(configuration_summary(groups))
 
     async def _apply_config(self):
@@ -238,12 +227,12 @@ class RunConfigurator(ts.Device):
             raise RuntimeError(f"Allowed experiments: {list(self._allowed())}")
         if self._groups is None:
             raise RuntimeError("configuration is not loaded")
+        self._aggregators = {}
         number = self._counter.allocate()
         try:
             await asyncio.to_thread(_persist_run_number, self.get_name(), number)
         except Exception as err:
             self._counter.last -= 1
-            self.set_state(tango.DevState.FAULT)
             self.set_status(f"could not store the run number: {err}")
             raise RuntimeError(self.get_status()) from err
         self._run_number = number
@@ -265,13 +254,11 @@ class RunConfigurator(ts.Device):
                 errors.append(f"{name}: {err}")
                 continue
             aggregators[name] = proxy
-        self._aggregators = aggregators
         if errors:
-            self.set_state(tango.DevState.FAULT)
-            self.set_status("apply failed: " + "; ".join(errors))
+            self.set_status(f"apply failed, run {number} not usable: " + "; ".join(errors))
             raise RuntimeError(self.get_status())
+        self._aggregators = aggregators
         names = ", ".join(aggregators)
-        self.set_state(tango.DevState.ON)
         self.set_status(f"configured run {number}: {names}")
 
 

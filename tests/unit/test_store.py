@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 import zarr
 
 from tangods_data_aggregator.store import RunStore
@@ -192,6 +193,7 @@ def test_reopen_trims_data_longer_than_timestamp(tmp_path):
     store.close(9.0)
     root = zarr.open_group(tmp_path / "sys_aggregator_1.zarr", mode="a")
     root["data_recorded/current/data"].append(np.asarray([99.0]))
+    root["data_recorded/current/quality"].append(np.asarray([0], dtype=np.uint8))
 
     again = _store(tmp_path)
     again.append_recorded("current", "dev/attr", "poll_attribute", _scalars(3, 1))
@@ -199,6 +201,35 @@ def test_reopen_trims_data_longer_than_timestamp(tmp_path):
     data, stamps = _recorded(tmp_path)
     assert data.tolist() == [0.0, 1.0, 2.0, 3.0]
     assert stamps.tolist() == data.tolist()
+
+
+def test_quality_is_stored_next_to_timestamp(tmp_path):
+    store = _store(tmp_path)
+    store.append_recorded(
+        "current", "dev/attr", "poll_attribute", [(1.0, 1.0), (2.0, 2.0, 2), (3.0, 3.0, 4)],
+    )
+    store.write_run("label", "dev/label", "x", 1.0, 4)
+    store.close(9.0)
+    root = zarr.open_group(tmp_path / "sys_aggregator_1.zarr", mode="r")
+    assert root["data_recorded/current/quality"][:].tolist() == [0, 2, 4]
+    assert root["data_run/label/quality"][:].tolist() == [4]
+
+
+def test_enum_labels_are_group_attributes(tmp_path):
+    store = _store(tmp_path)
+    store.append_recorded("mode", "dev/mode", "push_attribute", [(1, 1.0)], ["off", "on"])
+    store.write_run("start_mode", "dev/mode", 0, 1.0, labels=("off", "on"))
+    store.close(9.0)
+    root = zarr.open_group(tmp_path / "sys_aggregator_1.zarr", mode="r")
+    assert root["data_recorded/mode"].attrs["enum_labels"] == ["off", "on"]
+    assert root["data_run/start_mode"].attrs["enum_labels"] == ["off", "on"]
+
+
+def test_unknown_kind_is_refused(tmp_path):
+    store = _store(tmp_path)
+    with pytest.raises(ValueError):
+        store.append_recorded("x", "dev/x", "run_attribute", [(1.0, 1.0)])
+    store.close(1.0)
 
 
 def test_bytes_are_stored_as_unsigned_bytes(tmp_path):

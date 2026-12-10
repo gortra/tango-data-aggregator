@@ -1,30 +1,14 @@
 import asyncio
-import inspect
 import os
 import time
 
 import tango
 import tango.server as ts
 
-from tangods_data_aggregator.config import SECTIONS, Assignment
-from tangods_data_aggregator.runs import directory_nbytes, ensure_run_directory, next_deadline, store_name
+from tangods_data_aggregator.config import KINDS, SECTIONS, Assignment
+from tangods_data_aggregator.devices import is_on as is_start_allowed, resolve as _wait
+from tangods_data_aggregator.runs import ensure_run_directory, next_deadline, store_name
 from tangods_data_aggregator.store import RunStore
-
-_KINDS = {
-    "attributes_run": "run_attribute",
-    "attributes_poll": "poll_attribute",
-    "attributes_push": "push_attribute",
-}
-
-
-def is_start_allowed(device):
-    return device.get_state() == tango.DevState.ON
-
-
-async def _wait(value):
-    if inspect.isawaitable(value):
-        return await value
-    return value
 
 
 def _unpack(reading):
@@ -33,7 +17,7 @@ def _unpack(reading):
         value = str(value)
     if value is None:
         raise ValueError("attribute has no value")
-    return value, reading.time.totime()
+    return value, reading.time.totime(), int(reading.quality)
 
 
 class _Source:
@@ -42,6 +26,7 @@ class _Source:
         self.kind = kind
         self.proxy = None
         self.event_id = None
+        self.labels = None
 
 
 class DataAggregator(ts.Device):
@@ -278,7 +263,7 @@ class DataAggregator(ts.Device):
         sources = []
         discarded = []
         for section in SECTIONS:
-            kind = _KINDS[section]
+            kind = KINDS[section]
             for spec in assignment.section(section):
                 source = _Source(spec, kind)
                 try:
@@ -292,7 +277,7 @@ class DataAggregator(ts.Device):
                         await _wait(proxy.set_source(tango.DevSource.DEV))
                         proxies[spec.device] = proxy
                     source.proxy = proxy
-                    if kind == "push_attribute":
+                    if kind == KINDS["attributes_push"]:
                         source.event_id = await _wait(proxy.subscribe_event(
                             spec.attribute,
                             tango.EventType.CHANGE_EVENT,
@@ -302,32 +287,45 @@ class DataAggregator(ts.Device):
                     self.error_stream(f"{spec.full_name}: {err}")
                     discarded.append(spec.alias)
                     continue
+                source.labels = await self._enum_labels(source)
                 sources.append(source)
         self._sources = sources
         self._discarded = discarded
 
+    async def _enum_labels(self, source):
+        try:
+            config = await _wait(source.proxy.get_attribute_config(source.spec.attribute))
+        except tango.DevFailed as err:
+            self.debug_stream(f"{source.spec.full_name}: no attribute config: {err}")
+            return None
+        if config.data_type != tango.CmdArgType.DevEnum:
+            return None
+        return list(config.enum_labels) or None
+
     async def _write_run_attributes(self):
         pending = []
         for source in self._sources:
-            if source.kind != "run_attribute":
+            if source.kind != KINDS["attributes_run"]:
                 continue
             try:
                 reading = await _wait(source.proxy.read_attribute(source.spec.attribute))
-                value, timestamp = _unpack(reading)
+                value, timestamp, quality = _unpack(reading)
             except (tango.DevFailed, ValueError) as err:
                 self.error_stream(f"{source.spec.full_name}: {err}")
                 self._discarded.append(source.spec.alias)
                 continue
-            pending.append((source, value, timestamp))
+            pending.append((source, value, timestamp, quality))
 
         def write_all():
             errors = []
-            for source, value, timestamp in pending:
+            for source, value, timestamp, quality in pending:
                 message = self._store.write_run(
                     source.spec.alias,
                     source.spec.full_name,
                     value,
                     timestamp,
+                    quality,
+                    source.labels,
                 )
                 if message:
                     errors.append(message)
@@ -341,34 +339,41 @@ class DataAggregator(ts.Device):
         problems = []
         batches = []
         fullest = 0
+        polled = [source for source in self._sources if source.kind == KINDS["attributes_poll"]]
+        readings = await asyncio.gather(
+            *(_wait(source.proxy.read_attribute(source.spec.attribute)) for source in polled),
+            return_exceptions=True,
+        )
+        for source, reading in zip(polled, readings):
+            try:
+                if isinstance(reading, BaseException):
+                    raise reading
+                batches.append((source, [_unpack(reading)]))
+            except (tango.DevFailed, ValueError) as err:
+                self.debug_stream(f"{source.spec.full_name}: {err}")
+                problems.append(source.spec.alias)
         for source in self._sources:
-            if source.kind == "poll_attribute":
-                try:
-                    reading = await _wait(source.proxy.read_attribute(source.spec.attribute))
-                    batches.append((source, [_unpack(reading)]))
-                except (tango.DevFailed, ValueError) as err:
-                    self.debug_stream(f"{source.spec.full_name}: {err}")
-                    problems.append(source.spec.alias)
-            elif source.kind == "push_attribute" and source.event_id is not None:
-                try:
-                    events = await _wait(source.proxy.get_events(source.event_id))
-                except tango.DevFailed as err:
-                    self.debug_stream(f"{source.spec.full_name}: {err}")
+            if source.kind != KINDS["attributes_push"] or source.event_id is None:
+                continue
+            try:
+                events = list(await _wait(source.proxy.get_events(source.event_id)) or [])
+            except tango.DevFailed as err:
+                self.debug_stream(f"{source.spec.full_name}: {err}")
+                problems.append(source.spec.alias)
+                continue
+            fullest = max(fullest, len(events))
+            samples = []
+            for event in events:
+                if event.err or event.attr_value is None:
                     problems.append(source.spec.alias)
                     continue
-                samples = []
-                for event in list(events or []):
-                    if event.err or event.attr_value is None:
-                        problems.append(source.spec.alias)
-                        continue
-                    try:
-                        samples.append(_unpack(event.attr_value))
-                    except (TypeError, ValueError) as err:
-                        self.debug_stream(f"{source.spec.full_name}: {err}")
-                        problems.append(source.spec.alias)
-                fullest = max(fullest, len(samples))
-                if samples:
-                    batches.append((source, samples))
+                try:
+                    samples.append(_unpack(event.attr_value))
+                except (TypeError, ValueError) as err:
+                    self.debug_stream(f"{source.spec.full_name}: {err}")
+                    problems.append(source.spec.alias)
+            if samples:
+                batches.append((source, samples))
         self._n_buffer_current = fullest
 
         def write_all():
@@ -379,6 +384,7 @@ class DataAggregator(ts.Device):
                     source.spec.full_name,
                     source.kind,
                     samples,
+                    source.labels,
                 ))
             return errors
 
