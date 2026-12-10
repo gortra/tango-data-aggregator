@@ -91,19 +91,19 @@ def check_store(path, run_number):
     require("time_start" in root.attrs and "time_stop" in root.attrs, "time_start or time_stop missing")
     require(float(root.attrs["time_stop"]) >= float(root.attrs["time_start"]), "time_stop is earlier than time_start")
 
-    label = root["data_run/label"]
-    require(label.attrs["attribute_type"] == "run_attribute", label.attrs.get("attribute_type"))
-    require(label["data"].shape[0] == 1, f"run samples {label['data'].shape}")
+    run_group = root["data_run/string_scalar"]
+    require(run_group.attrs["attribute_type"] == "run_attribute", run_group.attrs.get("attribute_type"))
+    require(run_group["data"].shape[0] == 1, f"run samples {run_group['data'].shape}")
 
-    reading = root["data_recorded/reading"]
-    require(reading.attrs["attribute_type"] == "poll_attribute", reading.attrs.get("attribute_type"))
-    require(reading["data"].shape[0] >= 2, f"poll samples {reading['data'].shape[0]}")
+    polled = root["data_recorded/double_scalar"]
+    require(polled.attrs["attribute_type"] == "poll_attribute", polled.attrs.get("attribute_type"))
+    require(polled["data"].shape[0] >= 2, f"poll samples {polled['data'].shape[0]}")
 
-    events = root["data_recorded/events"]
-    require(events.attrs["attribute_type"] == "push_attribute", events.attrs.get("attribute_type"))
-    require(events["data"].shape[0] >= 1, f"push samples {events['data'].shape[0]}")
+    pushed = root["data_recorded/short_scalar_ro"]
+    require(pushed.attrs["attribute_type"] == "push_attribute", pushed.attrs.get("attribute_type"))
+    require(pushed["data"].shape[0] >= 1, f"push samples {pushed['data'].shape[0]}")
     print(
-        f"samples run={label['data'].shape[0]} poll={reading['data'].shape[0]} push={events['data'].shape[0]}"
+        f"samples run={run_group['data'].shape[0]} poll={polled['data'].shape[0]} push={pushed['data'].shape[0]}"
     )
 
 

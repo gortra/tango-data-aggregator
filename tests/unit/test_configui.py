@@ -1,7 +1,6 @@
+import asyncio
 import json
-import threading
 from types import SimpleNamespace
-from urllib import error, request
 
 import pytest
 
@@ -9,8 +8,11 @@ from tango_da.config import SECTIONS, load_config, parse_config
 from tango_da.configui import (
     Catalog,
     CatalogError,
-    bind,
+    addition_errors,
+    alias_from_pattern,
+    document_from_rows,
     load_document,
+    rows_from_document,
     save_document,
 )
 
@@ -182,8 +184,57 @@ def test_change_event_flag_requires_a_real_threshold():
         assert got["type"] == "DevShort"
         assert got["format"] == "SPECTRUM"
         assert got["unit"] == "A"
-        assert got["abs_change"] == ("" if abs_change is None else str(abs_change).strip())
-        assert got["rel_change"] == ("" if rel_change is None else str(rel_change).strip())
+        assert got["abs_change"] == _kept_threshold(abs_change)
+        assert got["rel_change"] == _kept_threshold(rel_change)
+
+
+def _kept_threshold(value) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if text.lower() in {"", "not specified", "nan", "none"}:
+        return ""
+    if text.lower().replace("not specified", "").strip(" \n,;") in {"", "nan"}:
+        return ""
+    return text
+
+
+def test_attribute_config_reads_a_pytango_info_list():
+    tango = pytest.importorskip("tango")
+    other = tango.AttributeInfoEx()
+    other.name = "double_scalar"
+    other.data_type = int(tango.CmdArgType.DevDouble)
+    other.data_format = tango.AttrDataFormat.SCALAR
+    info = tango.AttributeInfoEx()
+    info.name = "short_scalar_ro"
+    info.data_type = int(tango.CmdArgType.DevShort)
+    info.data_format = tango.AttrDataFormat.SCALAR
+    info.unit = "Not specified"
+    info.events.ch_event.abs_change = "1"
+    info.events.ch_event.rel_change = "Not specified"
+    found = tango.AttributeInfoListEx()
+    found.append(other)
+    found.append(info)
+
+    class Proxy:
+        def get_attribute_config_ex(self, name):
+            assert name == "short_scalar_ro"
+            return found
+
+    class Database:
+        def get_device_info(self, name):
+            return SimpleNamespace(exported=1)
+
+    got = Catalog(Database(), lambda name: Proxy()).attribute_config(
+        "sys/tg_test/1", "short_scalar_ro"
+    )
+    assert not isinstance(found, (list, tuple))
+    assert got["type"] == "DevShort"
+    assert got["format"] == "SCALAR"
+    assert got["unit"] == ""
+    assert got["abs_change"] == "1"
+    assert got["rel_change"] == ""
+    assert got["change_event"] is True
 
 
 def _good_document():
@@ -192,7 +243,7 @@ def _good_document():
             ["voltage", "lab-c/power_supply/1", "voltage", "sys/aggregator/1"],
         ],
         "attributes_poll": [
-            ["voltage", "sys/tg_test/1", "double_scalar", "sys/aggregator/1"],
+            ["double_scalar", "sys/tg_test/1", "double_scalar", "sys/aggregator/1"],
         ],
         "attributes_push": [
             ["short_scalar_ro", "sys/tg_test/1", "short_scalar_ro", "sys/aggregator/1"],
@@ -247,49 +298,176 @@ def test_save_rejects_what_parse_config_rejects(tmp_path, document):
     assert not (tmp_path / ".run.json.tmp").exists()
 
 
-def test_page_serves_the_lists_and_save_validation(tmp_path):
-    page, _database, recorder = catalog()
-    server = bind(page, "127.0.0.1", 0)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    host, port = server.server_address[:2]
-    base = f"http://{host}:{port}"
-    try:
-        with request.urlopen(base + "/") as response:
-            html = response.read().decode()
-        assert "polling_period" in html
-        assert "Add to push" in html
+def test_alias_pattern_uses_the_device_parts():
+    device = "sys/tg_test/1"
+    assert alias_from_pattern(device, "double_scalar", "{attribute}") == "double_scalar"
+    assert alias_from_pattern(device, "double_scalar", "{member}_{attribute}") == "1_double_scalar"
+    assert alias_from_pattern(
+        device, "double_scalar", "{family}_{member}_{attribute}",
+    ) == "tg_test_1_double_scalar"
 
-        with request.urlopen(base + "/api/tree?node=sys/tg_test") as response:
-            listing = json.load(response)
+
+def test_adding_rows_rejects_a_repeated_alias():
+    existing = rows_from_document(_good_document())
+    incoming = {
+        "alias": "voltage",
+        "device": "sys/tg_test/1",
+        "attribute": "State",
+        "aggregator": "sys/aggregator/1",
+        "section": "attributes_run",
+    }
+    assert any("duplicate alias 'voltage'" in item for item in addition_errors(existing, [incoming]))
+    incoming["section"] = "attributes_push"
+    assert any("duplicate alias 'voltage'" in item for item in addition_errors(existing, [incoming]))
+    incoming["alias"] = "state"
+    assert addition_errors(existing, [incoming]) == []
+    incoming["alias"] = "vol/tage"
+    assert addition_errors([], [incoming])
+
+
+def test_push_problem_subscribes_to_change_events_and_releases_them():
+    import tango
+
+    class PushProxy:
+        def __init__(self):
+            self.calls = []
+
+        def subscribe_event(self, name, event, size):
+            self.calls.append(("subscribe", name, event, size))
+            if name == "double_scalar":
+                raise RuntimeError("Event properties not set for double_scalar")
+            if name == "State":
+                raise RuntimeError(SimpleNamespace(desc="The polling is not started\nextra"))
+            return 4
+
+        def unsubscribe_event(self, event_id):
+            self.calls.append(("unsubscribe", event_id))
+
+    proxy = PushProxy()
+
+    class Database:
+        def get_device_info(self, name):
+            return SimpleNamespace(exported=1 if name == "sys/tg_test/1" else 0)
+
+    page = Catalog(Database(), lambda name: proxy)
+    assert page.push_problem("sys/tg_test/1", "short_scalar_ro") == ""
+    assert proxy.calls == [
+        ("subscribe", "short_scalar_ro", tango.EventType.CHANGE_EVENT, 1),
+        ("unsubscribe", 4),
+    ]
+    refused = page.push_problem("sys/tg_test/1", "double_scalar")
+    assert refused == "cannot subscribe to change events: Event properties not set for double_scalar"
+    refused = page.push_problem("sys/tg_test/1", "State")
+    assert refused == "cannot subscribe to change events: The polling is not started"
+    assert page.push_problem("sys/tg_test/2", "short_scalar_ro") == "sys/tg_test/2 is not exported"
+    assert [item[0] for item in proxy.calls].count("subscribe") == 3
+
+
+def test_the_page_opens_levels_without_reading_attributes_until_a_device_is_opened():
+    pytest.importorskip("nicegui")
+    asyncio.run(_open_the_tree())
+
+
+async def _open_the_tree():
+    from nicegui.testing import user_simulation
+
+    from tango_da.configui_page import Page
+
+    catalog_page, _database, recorder = catalog()
+    holder: dict = {}
+
+    def root():
+        holder["page"] = Page(catalog_page)
+        holder["page"].mount()
+
+    async with user_simulation(root) as user:
+        await user.open("/")
+        await user.should_see("Run configuration", retries=20)
+        await user.should_see("sys", retries=20)
+        await user.should_see("polling_period")
         assert recorder.opened == []
-        assert [item["name"] for item in listing["children"]] == ["1", "2"]
-
-        path = tmp_path / "run.json"
-        bad = _post(base + "/api/save", {"path": str(path), "document": {"attributes_run": []}})
-        assert bad[0] == 400
-        assert not path.exists()
-
-        good = _good_document()
-        status, payload = _post(base + "/api/save", {"path": str(path), "document": good})
-        assert status == 200
-        assert payload["saved"] == str(path)
-        assert load_config(path) == parse_config(good)
-
-        status, loaded = _post(base + "/api/load", {"path": str(path)})
-        assert status == 200
-        assert loaded["attributes_push"][0][0] == "short_scalar_ro"
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
+        await holder["page"]._fill(holder["page"].opened, "sys")
+        await user.should_see("tg_test")
+        await holder["page"]._fill(holder["page"].opened, "sys/tg_test")
+        await user.should_see("1")
+        assert recorder.opened == []
+        await holder["page"]._fill(holder["page"].opened, "sys/tg_test/1")
+        await user.should_see("Select all")
+        await user.should_see("double_scalar")
+        assert recorder.opened == ["sys/tg_test/1"]
+        user.find("double_scalar").click()
+        await user.should_see("sys/tg_test/1/double_scalar", retries=20)
+        await user.should_see("Add 1 to the file", retries=20)
 
 
-def _post(url, payload):
-    body = json.dumps(payload).encode()
-    req = request.Request(url, data=body, headers={"Content-Type": "application/json"})
-    try:
-        with request.urlopen(req) as response:
-            return response.status, json.load(response)
-    except error.HTTPError as err:
-        return err.code, json.load(err)
+def test_a_refused_push_is_shown_under_the_attribute_and_clears_with_the_list():
+    pytest.importorskip("nicegui")
+    asyncio.run(_push_note())
+
+
+async def _push_note():
+    from nicegui.testing import user_simulation
+
+    from tango_da.configui_page import Page
+
+    catalog_page, _database, _recorder = catalog()
+    catalog_page.push_problem = lambda device, attribute: (
+        "cannot subscribe to change events: The polling is not started"
+    )
+    holder: dict = {}
+
+    def root():
+        holder["page"] = Page(catalog_page)
+        holder["page"].mount()
+
+    async with user_simulation(root) as user:
+        await user.open("/")
+        await user.should_see("Run configuration", retries=20)
+        page = holder["page"]
+        key = "sys/tg_test/1/short_scalar"
+        page.selection[key] = {
+            "device": "sys/tg_test/1",
+            "attribute": "short_scalar",
+            "alias": "short_scalar",
+            "aggregator": "sys/aggregator/1",
+            "section": "attributes_run",
+            "type": "DevShort",
+            "format": "SCALAR",
+            "unit": "",
+            "abs_change": "",
+            "rel_change": "",
+            "change_event": False,
+            "error": "",
+            "push_problem": "",
+        }
+        page._rebuild_selection()
+        page.set_status(
+            "sys/tg_test/1/short_scalar: cannot subscribe to change events: The polling is not started",
+            True,
+        )
+
+        class Sender:
+            def __init__(self):
+                self.value = "attributes_push"
+
+            def set_value(self, value):
+                self.value = value
+
+        await page._use_push(page.selection[key], Sender())
+        assert page.selection[key]["section"] == "attributes_run"
+        assert page.selection[key]["push_problem"]
+        await user.should_see("The polling is not started")
+        assert "cannot subscribe" not in (page.status.text or "")
+        page.selection[key]["section"] = "attributes_poll"
+        page._forget_push(page.selection[key])
+        assert page.selection[key]["push_problem"] == ""
+        await user.should_not_see("The polling is not started", retries=5)
+
+
+def test_rows_round_trip_into_a_file_load_config_accepts(tmp_path):
+    document = _good_document()
+    rows = rows_from_document(document)
+    assert document_from_rows(rows) == {section: document[section] for section in SECTIONS}
+    path = tmp_path / "from_rows.json"
+    save_document(path, document_from_rows(rows))
+    assert load_config(path) == parse_config(document)

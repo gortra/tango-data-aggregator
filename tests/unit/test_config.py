@@ -88,6 +88,19 @@ def test_duplicate_alias_is_rejected():
         parse_config(data)
 
 
+def test_alias_is_unique_across_lists_and_aggregators():
+    data = _config()
+    data["attributes_push"].append(
+        ["voltage", "sys/tg_test/1", "double_scalar", "sys/aggregator/2"]
+    )
+    with pytest.raises(ValueError, match="duplicate alias 'voltage'"):
+        parse_config(data)
+    sections = parse_config(_config())["sys/aggregator/1"]
+    sections["attributes_poll"] = sections["attributes_run"]
+    with pytest.raises(ValueError, match="duplicate alias 'voltage'"):
+        make_assignment("demo", 1, 1.0, sections)
+
+
 def test_empty_configuration_is_rejected():
     with pytest.raises(ValueError, match="no attributes"):
         parse_config({name: [] for name in (

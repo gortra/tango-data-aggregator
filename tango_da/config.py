@@ -86,19 +86,18 @@ def parse_config(data: dict) -> dict[str, dict[str, tuple[AttributeRef, ...]]]:
     if not isinstance(data, dict):
         raise ValueError("configuration must be a JSON object")
     grouped: dict[str, dict[str, list[AttributeRef]]] = {}
+    seen_alias: set[str] = set()
     for section in SECTIONS:
         if section not in data:
             raise ValueError(f"configuration is missing {section}")
         rows = data[section]
         if not isinstance(rows, list):
             raise ValueError(f"{section} must be a list")
-        seen: dict[str, set[str]] = {}
         for index, row in enumerate(rows):
             alias, device, attribute, aggregator = _row(row, 4, f"{section}[{index}]")
-            per_alias = seen.setdefault(aggregator, set())
-            if alias in per_alias:
-                raise ValueError(f"duplicate alias {alias!r} in {section} for {aggregator}")
-            per_alias.add(alias)
+            if alias in seen_alias:
+                raise ValueError(f"duplicate alias {alias!r}")
+            seen_alias.add(alias)
             bucket = grouped.setdefault(aggregator, {name: [] for name in SECTIONS})
             bucket[section].append(AttributeRef(alias, device, attribute))
     if not grouped:
@@ -124,6 +123,12 @@ def make_assignment(
         if not isinstance(rows, tuple):
             rows = tuple(rows)
         values[name] = rows
+    seen_alias: set[str] = set()
+    for name in SECTIONS:
+        for item in values[name]:
+            if item.alias in seen_alias:
+                raise ValueError(f"duplicate alias {item.alias!r}")
+            seen_alias.add(item.alias)
     return Assignment(
         experiment=experiment,
         run_number=run_number,

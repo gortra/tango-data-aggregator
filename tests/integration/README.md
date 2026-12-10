@@ -62,11 +62,11 @@ Run that from this directory, or pass `-f tests/integration/compose.yaml` from t
 
 | Section | Alias | Source | What the check expects |
 | --- | --- | --- | --- |
-| `attributes_run` | `label` | `sys/tg_test/1/string_scalar` | one sample, read when recording starts |
-| `attributes_poll` | `reading` | `sys/tg_test/1/double_scalar` | at least two samples |
-| `attributes_push` | `events` | `sys/tg_test/1/short_scalar_ro` | at least one change event |
+| `attributes_run` | `string_scalar` | `sys/tg_test/1/string_scalar` | one sample, read when recording starts |
+| `attributes_poll` | `double_scalar` | `sys/tg_test/1/double_scalar` | at least two samples |
+| `attributes_push` | `short_scalar_ro` | `sys/tg_test/1/short_scalar_ro` | at least one change event |
 
-The alias is the group name in the store. All three rows name `sys/aggregator/1`, so one aggregator writes the whole run.
+The alias is the group name in the store. Poll and push both live under `data_recorded/<alias>`. Which of the two a group is, is the group attribute `attribute_type`. All three rows name `sys/aggregator/1`, so one aggregator writes the whole run.
 
 ## The check
 
@@ -140,3 +140,31 @@ sudo ./jive.sh
 The script runs `ska-tango-images-tango-jive:8.1.0` on `tango-da-test` with `TANGO_HOST=tango-db:12000`, and uses this desktop's display. `DISPLAY=:0` goes through XWayland. The same image contains Astor. This stack has no Starter, so Astor cannot start or stop these servers.
 
 The devices to open are `sys/tg_test/1`, `sys/aggregator/1`, and `sys/configurator/1`.
+
+## Config builder
+
+`pytest` checks the page with a fake database. `run.sh` does not open it. On this stack the page runs in a container on `tango-da-test`, the same place Jive runs. Compose still publishes nothing. A `TANGO_HOST` set in a desktop shell does not reach `tango-db:12000`, and the devices answer on `tangotest`, `aggregator`, and `configurator`. Those names resolve through Docker's DNS on the bridge.
+
+The device image installs this repository with the `gui` extra, which is what provides the page. An image built before that extra was added has no page. From the repository root, build and leave the stack up:
+
+```sh
+docker compose -f tests/integration/compose.yaml up -d --build --wait
+```
+
+Then start the page. From this directory:
+
+```sh
+./configui.sh
+```
+
+From the repository root that is `tests/integration/configui.sh`. The script runs `tango-da-test:latest` on `tango-da-test` with `TANGO_HOST=tango-db:12000`. It publishes the page on the host at <http://127.0.0.1:8765/>. `PORT` chooses another host port. Inside the container the process listens on `0.0.0.0` port 8765. `127.0.0.1` there is the container, so the browser on the desktop cannot open that address. The script mounts this directory at `/config`.
+
+A triangle opens a domain, a family, or a device. Attributes are leaves with a checkbox. Tick the ones you want, edit aliases and the aggregator in the selection table, and add every ticked row to the file in one step. Each alias is used once. `sys/tg_test/1` and `sys/aggregator/1` are exported. The aggregator list is `sys/aggregator/1`, marked exported. `short_scalar_ro` has `abs_change` set to 1 and is polled, so a change-event subscription succeeds and the page accepts it as push. Attributes left as the TangoTest image ships them have no threshold. Choosing push for one of those is refused, and the row stays on its previous list. Save runs the same subscription check for every push row.
+
+Load and Save use a path inside the page's container. `/config/run.json` is `run.json` in this directory, the file the configurator mounts at `/config/run.json`. Saving that path replaces the host file. Copy `run.json` first when the check should keep its original rows. The configurator holds the inode from when it started, so it keeps the previous text until it is recreated. From the repository root:
+
+```sh
+docker compose -f tests/integration/compose.yaml up -d --force-recreate configurator
+```
+
+A different name under `/config` is written into this directory on the host. The configurator does not have that path. The only file it mounts is `/config/run.json`.

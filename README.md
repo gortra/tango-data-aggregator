@@ -87,11 +87,18 @@ Each row is an alias, a device, an attribute, and the aggregator that records it
 
 - `attributes_run` is read once when recording starts. Use it for values that do not move during the run.
 - `attributes_poll` is read every poll period, from the device rather than from the Tango polling cache.
-- `attributes_push` must produce change events. The source attribute needs absolute or relative change thresholds, or the device has to push the events itself. An attribute that cannot be subscribed is named in the aggregator status and is left out of the store.
+- `attributes_push` must produce change events. The source attribute needs absolute or relative change thresholds, or the device has to push the events itself. An attribute that cannot be subscribed is named in the aggregator status and is left out of the store. The config page tries that subscription before it keeps a push row.
 
-The same alias may appear in more than one list. It may not appear twice in the same list. Two aggregators in one server, or on two hosts, receive only their own rows. Each of those aggregators has to be named in `allowed_aggregators`.
+An alias appears once in the file, across every list and every aggregator. That name is how a series is found after the run. Two aggregators in one server, or on two hosts, receive only their own rows. Each of those aggregators has to be named in `allowed_aggregators`.
 
-A browser page can build this file. On a machine that can reach the control system, with `TANGO_HOST` set the same way as any other Tango client, run `python -m tango_da.configui` and open <http://127.0.0.1:8765/>. `--host` and `--port` change the bind address; the default host is `127.0.0.1`. The path you load or save is a path on that machine, the same path you will give the configurator as `config_file`. The page does not talk to `RunConfigurator` and does not start a run.
+A browser page can build this file. It is an optional install, so the device servers stay free of it:
+
+```
+pip install '.[gui]'
+python -m tango_da.configui
+```
+
+Run that on a machine that can reach the control system, with `TANGO_HOST` set the same way as any other Tango client, and open <http://127.0.0.1:8765/>. `--host` and `--port` change the bind address; the default host is `127.0.0.1`. The tree opens one level at a time. Tick the attributes you want, edit their aliases and aggregator in the selection table, and add them to the file together. Save refuses a repeated alias, and a push row whose change-event subscription fails. The path you load or save is a path on that machine, the same path you will give the configurator as `config_file`. The page does not talk to `RunConfigurator` and does not start a run.
 
 ### What is in the store
 

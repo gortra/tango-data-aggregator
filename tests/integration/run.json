@@ -1,11 +1,11 @@
 {
   "attributes_run": [
-    ["label", "sys/tg_test/1", "string_scalar", "sys/aggregator/1"]
+    ["string_scalar", "sys/tg_test/1", "string_scalar", "sys/aggregator/1"]
   ],
   "attributes_poll": [
-    ["reading", "sys/tg_test/1", "double_scalar", "sys/aggregator/1"]
+    ["double_scalar", "sys/tg_test/1", "double_scalar", "sys/aggregator/1"]
   ],
   "attributes_push": [
-    ["events", "sys/tg_test/1", "short_scalar_ro", "sys/aggregator/1"]
+    ["short_scalar_ro", "sys/tg_test/1", "short_scalar_ro", "sys/aggregator/1"]
   ]
 }

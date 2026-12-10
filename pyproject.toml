@@ -28,6 +28,7 @@ keywords= ["lib", "data-acquisition", "data-aggregator"]
 
 [project.optional-dependencies]
 tests = ["pytest"]
+gui = ["nicegui>=4,<5"]
 
 [tool.setuptools.packages.find]
 include = ["tango_da*"]

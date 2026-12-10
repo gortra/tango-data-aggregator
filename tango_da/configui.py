@@ -12,11 +12,7 @@ import math
 import os
 import re
 import sys
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from importlib.resources import files
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
 
 from tango_da.config import SECTIONS, parse_config
 
@@ -83,15 +79,43 @@ def _label(value) -> str:
     if value is None:
         return ""
     name = getattr(value, "name", None)
-    if isinstance(name, str) and not isinstance(value, (str, bytes)):
+    if isinstance(name, str) and not isinstance(value, (str, bytes, int, float, bool)):
         return name
     return str(value)
+
+
+def _type_name(value) -> str:
+    """Attribute type as ``DevShort``, including PyTango's integer code."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        try:
+            from tango import CmdArgType
+
+            return CmdArgType(int(value)).name
+        except Exception:
+            return str(value)
+    return _label(value)
 
 
 def _text(value) -> str:
     if value is None:
         return ""
     return str(value).strip()
+
+
+def _optional_text(value) -> str:
+    """Blank Tango's placeholder strings such as ``Not specified``."""
+    text = _text(value)
+    if text.lower() in _UNSET_TEXT:
+        return ""
+    if not _NOT_SPECIFIED.sub(" ", text).strip():
+        return ""
+    return text
+
+
+def _threshold_text(value) -> str:
+    if not _threshold_set(value):
+        return ""
+    return _text(value)
 
 
 def _parts(node: str) -> list[str]:
@@ -170,13 +194,39 @@ class Catalog:
         return {
             "device": device,
             "attribute": attribute,
-            "type": _label(getattr(info, "data_type", "")),
+            "type": _type_name(getattr(info, "data_type", "")),
             "format": _label(getattr(info, "data_format", "")),
-            "unit": _text(getattr(info, "unit", "")),
-            "abs_change": _text(abs_change),
-            "rel_change": _text(rel_change),
+            "unit": _optional_text(getattr(info, "unit", "")),
+            "abs_change": _threshold_text(abs_change),
+            "rel_change": _threshold_text(rel_change),
             "change_event": change_events_configured(abs_change, rel_change),
         }
+
+    def push_problem(self, device: str, attribute: str) -> str:
+        """Empty when this attribute can be stored as a push row.
+
+        The check opens the same change-event subscription the aggregator
+        opens, with a one-event buffer, and closes it again. Tango rejects
+        the subscription when the attribute has no change threshold and does
+        not push the events itself.
+        """
+        device = _device_name(device)
+        if not isinstance(attribute, str) or not attribute:
+            return "attribute name is required"
+        proxy = self._exported_proxy(device)
+        if proxy is None:
+            return f"{device} is not exported"
+        try:
+            import tango
+
+            event_id = proxy.subscribe_event(attribute, tango.EventType.CHANGE_EVENT, 1)
+        except Exception as err:
+            return f"cannot subscribe to change events: {_failure_text(err)}"
+        try:
+            proxy.unsubscribe_event(event_id)
+        except Exception:
+            pass
+        return ""
 
     def aggregators(self) -> list[dict]:
         """Devices of class ``DataAggregator``. Exported ones are marked."""
@@ -245,12 +295,47 @@ def _attribute_info(proxy, attribute):
     reader = getattr(proxy, "get_attribute_config_ex", None)
     if reader is not None:
         found = reader(attribute)
-        if isinstance(found, (list, tuple)):
-            if not found:
-                raise CatalogError(f"no configuration for {attribute}")
-            return found[0]
+    else:
+        found = proxy.get_attribute_config(attribute)
+    return _single_config(found, attribute)
+
+
+def _single_config(found, attribute: str):
+    """One attribute record from a config object or from PyTango's list.
+
+    ``AttributeInfoListEx`` is indexable and has a length, and it is not a
+    ``list`` or a ``tuple``. Treating that object as the attribute record
+    leaves type, format, unit, and the change thresholds empty.
+    """
+    items = _config_items(found)
+    if items is None:
         return found
-    return proxy.get_attribute_config(attribute)
+    if not items:
+        raise CatalogError(f"no configuration for {attribute}")
+    wanted = attribute.casefold()
+    for item in items:
+        name = getattr(item, "name", None)
+        if isinstance(name, str) and name.casefold() == wanted:
+            return item
+    return items[0]
+
+
+def _config_items(found):
+    if found is None or isinstance(found, (str, bytes)):
+        return None
+    if isinstance(found, (list, tuple)):
+        return list(found)
+    # A single AttributeInfoEx has data_type. The list type does not.
+    if hasattr(found, "data_type"):
+        return None
+    try:
+        length = len(found)
+    except TypeError:
+        return None
+    try:
+        return [found[index] for index in range(length)]
+    except (TypeError, IndexError, KeyError):
+        return None
 
 
 def _change_values(info) -> tuple[object, object]:
@@ -289,125 +374,130 @@ def load_document(path: str | Path) -> dict:
     return data
 
 
-class ConfigApp:
-    def __init__(self, catalog: Catalog):
-        self.catalog = catalog
-        self._lock = threading.Lock()
-        self._page = files("tango_da").joinpath("configui.html").read_bytes()
+SECTION_LABELS = {
+    "attributes_run": "Run",
+    "attributes_poll": "Poll",
+    "attributes_push": "Push",
+}
 
-    def handler(self):
-        app = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                app.respond(self, "GET")
-
-            def do_POST(self):
-                app.respond(self, "POST")
-
-            def log_message(self, fmt, *args):
-                sys.stderr.write("%s - %s\n" % (self.log_date_time_string(), fmt % args))
-
-        return Handler
-
-    def respond(self, request: BaseHTTPRequestHandler, method: str) -> None:
-        try:
-            with self._lock:
-                status, content_type, body = self._handle(request, method)
-        except (CatalogError, ValueError, OSError) as err:
-            status = 400
-            content_type = "application/json; charset=utf-8"
-            body = _json_bytes({"error": str(err)})
-        except Exception as err:
-            status = 500
-            content_type = "application/json; charset=utf-8"
-            body = _json_bytes({"error": str(err)})
-        request.send_response(status)
-        request.send_header("Content-Type", content_type)
-        request.send_header("Content-Length", str(len(body)))
-        request.send_header("Cache-Control", "no-store")
-        request.end_headers()
-        request.wfile.write(body)
-
-    def _handle(self, request: BaseHTTPRequestHandler, method: str):
-        parsed = urlsplit(request.path)
-        query = parse_qs(parsed.query)
-        if method == "GET" and parsed.path == "/":
-            return 200, "text/html; charset=utf-8", self._page
-        if method == "GET" and parsed.path == "/api/tree":
-            node = query.get("node", [""])[0]
-            return 200, "application/json; charset=utf-8", _json_bytes(self.catalog.children(node))
-        if method == "GET" and parsed.path == "/api/search":
-            found = self.catalog.search(query.get("q", [""])[0])
-            return 200, "application/json; charset=utf-8", _json_bytes({"devices": found})
-        if method == "GET" and parsed.path == "/api/attribute":
-            device = query.get("device", [""])[0]
-            attribute = query.get("attribute", [""])[0]
-            if not device or not attribute:
-                raise CatalogError("device and attribute are required")
-            payload = self.catalog.attribute_config(device, attribute)
-            return 200, "application/json; charset=utf-8", _json_bytes(payload)
-        if method == "GET" and parsed.path == "/api/aggregators":
-            payload = {"aggregators": self.catalog.aggregators()}
-            return 200, "application/json; charset=utf-8", _json_bytes(payload)
-        if method == "POST" and parsed.path in {"/api/load", "/api/save"}:
-            body = _read_body(request)
-            path = _request_path(body)
-            if parsed.path == "/api/load":
-                return 200, "application/json; charset=utf-8", _json_bytes(load_document(path))
-            document = body.get("document")
-            save_document(path, document)
-            return 200, "application/json; charset=utf-8", _json_bytes({"saved": path})
-        return 404, "application/json; charset=utf-8", _json_bytes({"error": "not found"})
+ALIAS_PATTERNS = (
+    "{attribute}",
+    "{member}_{attribute}",
+    "{family}_{member}_{attribute}",
+)
 
 
-def _json_bytes(payload) -> bytes:
-    return json.dumps(payload).encode("utf-8")
+def alias_from_pattern(device: str, attribute: str, pattern: str) -> str:
+    """Fill an alias pattern from a device name and an attribute name.
 
-
-def _read_body(request: BaseHTTPRequestHandler) -> dict:
-    length_text = request.headers.get("Content-Length", "0")
+    The tokens are ``{domain}``, ``{family}``, ``{member}``, and ``{attribute}``.
+    """
+    domain, family, member = _device_name(device).split("/")
     try:
-        length = int(length_text)
-    except ValueError as err:
-        raise ValueError("Content-Length must be an integer") from err
-    if length < 0 or length > _MAX_BODY:
-        raise ValueError("request body is too large")
-    raw = request.rfile.read(length) if length else b""
-    if not raw:
-        raise ValueError("request body is required")
-    try:
-        body = json.loads(raw.decode("utf-8"))
-    except json.JSONDecodeError as err:
-        raise ValueError(f"request is not JSON: {err}") from err
-    if not isinstance(body, dict):
-        raise ValueError("request must be a JSON object")
-    return body
+        return pattern.format(
+            domain=domain,
+            family=family,
+            member=member,
+            attribute=attribute,
+        )
+    except (IndexError, KeyError, ValueError) as err:
+        raise ValueError(f"alias pattern {pattern!r} cannot be applied: {err}") from err
 
 
-def _request_path(body: dict) -> str:
-    path = body.get("path")
-    if not isinstance(path, str) or not path.strip():
-        raise ValueError("path is required")
-    return path
+def field_problem(alias: str, attribute: str) -> str:
+    """Empty string when this alias and attribute would pass :func:`parse_config`."""
+    if not isinstance(alias, str) or not alias.strip() or alias.strip() in {".", ".."}:
+        return "The alias is empty."
+    text = alias.strip()
+    if "/" in text or "\\" in text:
+        return f"The alias must not contain a slash: {text!r}"
+    if (
+        not isinstance(attribute, str)
+        or not attribute
+        or attribute in {".", ".."}
+        or "/" in attribute
+        or "\\" in attribute
+    ):
+        return "The attribute name must not contain a slash."
+    return ""
 
 
-def bind(catalog: Catalog, host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
-    server = ThreadingHTTPServer((host, port), ConfigApp(catalog).handler())
-    server.daemon_threads = True
-    return server
+def duplicate_messages(rows: list[dict], relevant: set[str] | None = None) -> list[str]:
+    """Aliases used more than once in the file.
+
+    An alias names one series. ``relevant`` limits the messages to those
+    aliases. ``None`` reports every repeat.
+    """
+    counts: dict[str, int] = {}
+    for row in rows:
+        alias = str(row.get("alias", "")).strip()
+        if not alias:
+            continue
+        counts[alias] = counts.get(alias, 0) + 1
+    messages = []
+    for alias, count in counts.items():
+        if count < 2:
+            continue
+        if relevant is not None and alias not in relevant:
+            continue
+        messages.append(f"duplicate alias {alias!r}")
+    return messages
 
 
-def serve(catalog: Catalog, host: str = "127.0.0.1", port: int = 8765) -> None:
-    server = bind(catalog, host, port)
-    bound_host, bound_port = server.server_address[:2]
-    print(f"Config builder at http://{bound_host}:{bound_port}/", flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print(flush=True)
-    finally:
-        server.server_close()
+def addition_errors(existing: list[dict], incoming: list[dict]) -> list[str]:
+    """Problems that would make ``existing + incoming`` fail :func:`parse_config`."""
+    problems = []
+    for row in incoming:
+        where = f"{row.get('device', '')}/{row.get('attribute', '')}"
+        problem = field_problem(str(row.get("alias", "")), str(row.get("attribute", "")))
+        if problem:
+            problems.append(f"{where}: {problem}")
+        if not row.get("aggregator"):
+            problems.append(f"{where}: choose an aggregator")
+        if row.get("section") not in SECTIONS:
+            problems.append(f"{where}: choose run, poll, or push")
+    relevant = {
+        str(row.get("alias", "")).strip()
+        for row in incoming
+        if str(row.get("alias", "")).strip()
+    }
+    problems.extend(duplicate_messages(existing + incoming, relevant))
+    return problems
+
+
+def _failure_text(err: BaseException) -> str:
+    for item in getattr(err, "args", ()):
+        desc = getattr(item, "desc", None)
+        if isinstance(desc, str) and desc.strip():
+            return desc.strip().splitlines()[0]
+    lines = [line.strip() for line in str(err).splitlines() if line.strip()]
+    return lines[0] if lines else err.__class__.__name__
+
+
+def document_from_rows(rows: list[dict]) -> dict:
+    document = {section: [] for section in SECTIONS}
+    for row in rows:
+        document[row["section"]].append([
+            str(row["alias"]).strip(),
+            row["device"],
+            row["attribute"],
+            row["aggregator"],
+        ])
+    return document
+
+
+def rows_from_document(document: dict) -> list[dict]:
+    rows = []
+    for section in SECTIONS:
+        for alias, device, attribute, aggregator in document[section]:
+            rows.append({
+                "alias": alias,
+                "device": device,
+                "attribute": attribute,
+                "aggregator": aggregator,
+                "section": section,
+            })
+    return rows
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -421,9 +511,17 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8765, help="bind port (default 8765)")
     args = parser.parse_args(argv)
+    try:
+        import nicegui  # noqa: F401
+    except ImportError:
+        sys.exit(
+            "The config page needs the gui extra.\n"
+            "  pip install 'tango-da[gui]'\n"
+        )
     import tango
+    from tango_da.configui_page import run_page
 
-    serve(Catalog(tango.Database(), tango.DeviceProxy), args.host, args.port)
+    run_page(Catalog(tango.Database(), tango.DeviceProxy), args.host, args.port)
 
 
 if __name__ == "__main__":
