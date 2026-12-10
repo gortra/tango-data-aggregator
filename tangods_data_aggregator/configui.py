@@ -14,7 +14,7 @@ import re
 import sys
 from pathlib import Path
 
-from tango_da.config import SECTIONS, parse_config
+from tangods_data_aggregator.config import SECTIONS, parse_config
 
 _MAX_BODY = 1_000_000
 _UNSET_TEXT = {"", "not specified", "nan", "none"}
@@ -516,10 +516,10 @@ def main(argv: list[str] | None = None) -> None:
     except ImportError:
         sys.exit(
             "The config page needs the gui extra.\n"
-            "  pip install 'tango-da[gui]'\n"
+            "  pip install 'tangods-data-aggregator[gui]'\n"
         )
     import tango
-    from tango_da.configui_page import run_page
+    from tangods_data_aggregator.configui_page import run_page
 
     run_page(Catalog(tango.Database(), tango.DeviceProxy), args.host, args.port)
 

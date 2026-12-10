@@ -3,7 +3,7 @@ requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "tango-da"
+name = "tangods-data-aggregator"
 version = "3.0"
 authors = [
     {name = "Rafael Gort", email = "rafael.gort@gmail.com"},
@@ -11,7 +11,7 @@ authors = [
 maintainers = [
   {name = "Rafael Gort", email = "rafael.gort@gmail.com"}
 ]
-description="A python package for data acquisition, using tango-controls"
+description="Tango Data Aggregator, a Python package for recording Tango attribute values"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -31,7 +31,7 @@ tests = ["pytest"]
 gui = ["nicegui>=4,<5"]
 
 [tool.setuptools.packages.find]
-include = ["tango_da*"]
+include = ["tangods_data_aggregator*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/unit"]

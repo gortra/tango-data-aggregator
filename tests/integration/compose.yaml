@@ -136,7 +136,7 @@ services:
         condition: service_completed_successfully
       tangotest:
         condition: service_healthy
-    entrypoint: ["python", "-m", "tango_da.DataAggregator"]
+    entrypoint: ["python", "-m", "tangods_data_aggregator.DataAggregator"]
     command:
       - aggregator
       - -ORBendPoint
@@ -166,7 +166,7 @@ services:
         condition: service_completed_successfully
       aggregator:
         condition: service_healthy
-    entrypoint: ["python", "-m", "tango_da.RunConfigurator"]
+    entrypoint: ["python", "-m", "tangods_data_aggregator.RunConfigurator"]
     command:
       - configurator
       - -ORBendPoint

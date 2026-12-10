@@ -1,7 +1,16 @@
-Continuous data acquisition using Tango-Controls
-================================================
+# Tango Data Aggregator
 
-## Overview
+Python Tango device classes that record a chosen set of attributes for the length of a run and store the samples as Zarr.
+
+## Tango Controls
+
+[Tango Controls](https://tango-controls.readthedocs.io/) is a distributed control system for instruments and facilities. Equipment and services show up as **devices**. A client looks up a device by name, then reads attributes, writes attributes, or calls commands.
+
+A **device class** is the reusable definition of that behavior: the attributes, the commands, and the code behind them. A **device server** is the process that runs one or more classes. Each device in that process is one instance of a class. The instance has its own name, `domain/family/member`, and its own **properties**. The class is shared. The properties are what make one instance record one experiment and another record a different one.
+
+In a facility installation a Tango database records the servers, the device names, and the properties. Clients use a short name such as `sys/aggregator/1`. `TANGO_HOST` (usually `host:10000`) is how a process finds that database. The servers in this package are started that way. The database is part of a Tango installation, not of this package.
+
+## The classes in this package
 
 Tango Controls can deliver an attribute in two ways. A client can read it on a period, or the server can push a change event. `DataAggregator` records a chosen set of attributes either way. `RunConfigurator` is the device an operator drives. It can sit on a different host from the aggregators. One aggregator belongs to one configurator. Several configurators can run at once, each with its own aggregators, for different experiments. Several aggregators of one configurator may share a run, and each one writes only the attributes assigned to it.
 
@@ -19,13 +28,29 @@ Both device classes use asyncio. Reads and event subscriptions go through awaita
 
 ## Installation
 
-Use a virtual environment that has PyTango, then from this repository:
+Python 3.11 or newer. The package depends on PyTango, NumPy, and Zarr 3. PyTango is the Tango binding and includes the Tango client library. NumPy is the array library the stores are built on. Zarr is the format of a run store.
 
-```
+A running configurator and its aggregators need a Tango database reachable through `TANGO_HOST`. The config page is a client of that same database. Neither the database nor Jive comes with this package.
+
+From a checkout of this repository:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
 pip install .
 ```
 
-Dependencies are PyTango, NumPy, and Zarr. Python >= 3.11.
+`pip install .` installs `tangods-data-aggregator` together with PyTango, NumPy, and Zarr. Use `pip install -e .` while you are changing the source, so a running server follows this checkout.
+
+The config page is optional, so the device servers stay free of it:
+
+```bash
+pip install '.[gui]'
+```
+
+Unit tests are the other extra. `pip install '.[tests]'` installs pytest. The commands are under Tests below.
+
+PyTango is also commonly installed from conda-forge (`conda install -c conda-forge pytango`), which is the usual way to get Jive and the other Tango tools as well. Activate that environment and run `pip install .` there.
 
 ## Device properties
 
@@ -44,11 +69,11 @@ Set these before the servers start.
 
 ## Usage
 
-Start the servers. The instance name is the one registered in the Tango database. The two servers do not have to be on the same machine.
+Set `TANGO_HOST` to the database these servers are registered in. The argument is the instance name from that registration. The two servers do not have to be on the same machine.
 
-```
-python -m tango_da.DataAggregator <instance>
-python -m tango_da.RunConfigurator <instance>
+```bash
+python -m tangods_data_aggregator.DataAggregator <instance>
+python -m tangods_data_aggregator.RunConfigurator <instance>
 ```
 
 The operator sets three memorized attributes on the configurator:
@@ -91,11 +116,10 @@ Each row is an alias, a device, an attribute, and the aggregator that records it
 
 An alias appears once in the file, across every list and every aggregator. That name is how a series is found after the run. Two aggregators in one server, or on two hosts, receive only their own rows. Each of those aggregators has to be named in `allowed_aggregators`.
 
-A browser page can build this file. It is an optional install, so the device servers stay free of it:
+A browser page can build this file. It is the `gui` extra from Installation, so the device servers stay free of it:
 
-```
-pip install '.[gui]'
-python -m tango_da.configui
+```bash
+python -m tangods_data_aggregator.configui
 ```
 
 Run that on a machine that can reach the control system, with `TANGO_HOST` set the same way as any other Tango client, and open <http://127.0.0.1:8765/>. `--host` and `--port` change the bind address; the default host is `127.0.0.1`. The tree opens one level at a time. Tick the attributes you want, edit their aliases and aggregator in the selection table, and add them to the file together. Save refuses a repeated alias, and a push row whose change-event subscription fails. The path you load or save is a path on that machine, the same path you will give the configurator as `config_file`. The page does not talk to `RunConfigurator` and does not start a run.
@@ -125,23 +149,22 @@ The configurator's `run_size` is the sum of those sizes. `run_duration` counts s
 
 ## Tests
 
-Unit tests need no Tango database and no Docker:
+### Unit tests
 
-```
-pip install .[tests]
+```bash
+pip install '.[tests]'
 pytest
 ```
 
 `pytest` collects `tests/unit` only.
 
-The integration stack is a separate command. The Compose project and the bridge are both named `tango-da-test`. It starts a database, one TangoTest, one configurator, and one aggregator. The configurator does not see the data volume. The check records for a few seconds, opens the Zarr store, and then opens a second run.
+### Integration test (docker)
 
+The integration stack is a separate command, run from `tests/integration`. The Compose project and the bridge are both named `tango-da-test`. It starts a database, one TangoTest, one configurator, and one aggregator. The configurator does not see the data volume. The check records for a few seconds, opens the Zarr store, and then opens a second run.
+
+```bash
+cd tests/integration
+./run.sh
 ```
-tests/integration/run.sh
-```
 
-The check uses `tests/integration/run.json`, which records three attributes of `sys/tg_test/1`. How the stack is put together, how to leave it running, and how to open it in Jive are described in `tests/integration/README.md`.
-
-## What Tango Controls is
-
-Tango Controls is a toolkit for building distributed control systems. Devices expose attributes, commands, and properties stored in the Tango database. Clients talk to them through proxies, including across hosts.
+The check uses `run.json` in that directory, which records three attributes of `sys/tg_test/1`. How the stack is put together, how to leave it running, and how to open it in Jive are described in `tests/integration/README.md`.

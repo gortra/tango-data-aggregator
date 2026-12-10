@@ -20,7 +20,7 @@ import time
 import numpy as np
 import zarr
 
-from tango_da.runs import directory_nbytes
+from tangods_data_aggregator.runs import directory_nbytes
 
 _STRING = np.dtypes.StringDType()
 _CHUNK_BYTES = 1 << 20

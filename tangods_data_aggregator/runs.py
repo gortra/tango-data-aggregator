@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 
-from tango_da.config import check_experiment_name
+from tangods_data_aggregator.config import check_experiment_name
 
 
 class RunCounter:

@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from tango_da.config import SECTIONS, load_config, parse_config
-from tango_da.configui import (
+from tangods_data_aggregator.config import SECTIONS, load_config, parse_config
+from tangods_data_aggregator.configui import (
     Catalog,
     CatalogError,
     addition_errors,
@@ -371,7 +371,7 @@ def test_the_page_opens_levels_without_reading_attributes_until_a_device_is_open
 async def _open_the_tree():
     from nicegui.testing import user_simulation
 
-    from tango_da.configui_page import Page
+    from tangods_data_aggregator.configui_page import Page
 
     catalog_page, _database, recorder = catalog()
     holder: dict = {}
@@ -408,7 +408,7 @@ def test_a_refused_push_is_shown_under_the_attribute_and_clears_with_the_list():
 async def _push_note():
     from nicegui.testing import user_simulation
 
-    from tango_da.configui_page import Page
+    from tangods_data_aggregator.configui_page import Page
 
     catalog_page, _database, _recorder = catalog()
     catalog_page.push_problem = lambda device, attribute: (

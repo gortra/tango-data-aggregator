@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from tango_da.config import (
+from tangods_data_aggregator.config import (
     Assignment,
     check_aggregators,
     configuration_document,

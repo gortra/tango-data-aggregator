@@ -1,14 +1,12 @@
 #!/bin/sh
 # Device check on the tango-da-test bridge. Unit tests stay on pytest.
+# Run from this directory: ./run.sh
 set -eu
 
-root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
-cd "$root"
-
-file=tests/integration/compose.yaml
+cd "$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
 
 compose() {
-    docker compose -f "$file" "$@"
+    docker compose "$@"
 }
 
 compose down -v --remove-orphans
@@ -31,6 +29,6 @@ set -e
 if [ "$status" -eq 0 ]; then
     compose down -v --remove-orphans
 else
-    echo "Check failed. The stack is still up. Logs: docker compose -f $file logs" >&2
+    echo "Check failed. The stack is still up. Logs: docker compose logs" >&2
 fi
 exit "$status"

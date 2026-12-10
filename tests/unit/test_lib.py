@@ -1,4 +1,4 @@
-import tango_da as tda
+import tangods_data_aggregator as tda
 
 
 def test_package_imports():

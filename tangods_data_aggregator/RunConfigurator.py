@@ -5,7 +5,7 @@ import time
 import tango
 import tango.server as ts
 
-from tango_da.config import (
+from tangods_data_aggregator.config import (
     check_aggregators,
     check_experiment_name,
     configuration_document,
@@ -13,7 +13,7 @@ from tango_da.config import (
     load_config,
     make_assignment,
 )
-from tango_da.runs import RunCounter
+from tangods_data_aggregator.runs import RunCounter
 
 
 def is_on(device):

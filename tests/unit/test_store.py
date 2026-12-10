@@ -1,7 +1,7 @@
 import numpy as np
 import zarr
 
-from tango_da.store import RunStore
+from tangods_data_aggregator.store import RunStore
 
 
 def _store(tmp_path, name="sys_aggregator_1.zarr"):

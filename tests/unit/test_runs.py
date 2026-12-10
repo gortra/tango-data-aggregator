@@ -2,7 +2,7 @@ import os
 
 import pytest
 
-from tango_da.runs import (
+from tangods_data_aggregator.runs import (
     RunCounter,
     directory_nbytes,
     ensure_run_directory,

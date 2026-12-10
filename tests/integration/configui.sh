@@ -1,6 +1,6 @@
 #!/bin/sh
 # Config builder on tango-da-test. The integration stack has to be up,
-# built from a tree that contains tango_da/configui.py.
+# built from a tree that contains tangods_data_aggregator/configui.py.
 # The page is http://127.0.0.1:${PORT:-8765}/ on the host.
 # TANGO_HOST is the Docker database, not whatever the shell exports.
 # This directory is mounted at /config, so /config/run.json is run.json here.
@@ -11,8 +11,8 @@ here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 
 if ! docker image inspect tango-da-test:latest >/dev/null 2>&1; then
     echo "Image tango-da-test:latest is not present." >&2
-    echo "From the repository root:" >&2
-    echo "  docker compose -f tests/integration/compose.yaml up -d --build --wait" >&2
+    echo "From this directory:" >&2
+    echo "  docker compose up -d --build --wait" >&2
     exit 1
 fi
 
@@ -25,4 +25,4 @@ exec docker run --rm \
     -e TANGO_HOST=tango-db:12000 \
     -v "${here}:/config" \
     tango-da-test:latest \
-    python -m tango_da.configui --host 0.0.0.0 --port 8765
+    python -m tangods_data_aggregator.configui --host 0.0.0.0 --port 8765

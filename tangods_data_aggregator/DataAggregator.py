@@ -6,9 +6,9 @@ import time
 import tango
 import tango.server as ts
 
-from tango_da.config import SECTIONS, Assignment
-from tango_da.runs import directory_nbytes, ensure_run_directory, next_deadline, store_name
-from tango_da.store import RunStore
+from tangods_data_aggregator.config import SECTIONS, Assignment
+from tangods_data_aggregator.runs import directory_nbytes, ensure_run_directory, next_deadline, store_name
+from tangods_data_aggregator.store import RunStore
 
 _KINDS = {
     "attributes_run": "run_attribute",

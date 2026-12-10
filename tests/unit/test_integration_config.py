@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from tango_da.config import load_config
+from tangods_data_aggregator.config import load_config
 
 
 def test_integration_config_uses_one_tango_test_device():

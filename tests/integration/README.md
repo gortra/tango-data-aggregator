@@ -4,6 +4,8 @@ A small Tango system that runs `RunConfigurator` and `DataAggregator` against a 
 
 The Compose project and the bridge are both named `tango-da-test`. Nothing is published on the host. Inside the bridge, `TANGO_HOST` is `tango-db:12000`. A shell on the desktop is not on that bridge, so a `TANGO_HOST` set in the shell does not reach this database.
 
+Every command below is run from this directory. `docker compose` reads `compose.yaml` here. The image build context is the repository root, which the compose file points at, so the working directory does not have to be the root.
+
 Unit tests stay outside this stack. `pytest` collects `tests/unit` only and needs no Docker.
 
 ## What is running
@@ -35,7 +37,15 @@ The database, TangoTest, and configuration images are pinned to `linux/x86_64`, 
 
 ## The device image
 
-`Dockerfile` starts from the official `python:3.14.11-slim` image. That is the newest Python for which PyTango, NumPy, and numcodecs all publish wheels. `pip install` of this repository brings in PyTango, NumPy, and Zarr. `DataAggregator`, `RunConfigurator`, and `check_run.py` all use that image. Compose treats an aggregator or a configurator as healthy once `DeviceProxy.ping()` succeeds. The database and TangoTest containers keep `tango_admin` from their own SKAO images. The first `up` builds the device image. Later runs reuse the tag `tango-da-test:latest` until the source or the Dockerfile changes.
+`Dockerfile` starts from the official `python:3.14.11-slim` image. That is the newest Python for which PyTango, NumPy, and numcodecs all publish wheels. `pip install` of this repository brings in PyTango, NumPy, and Zarr. `DataAggregator`, `RunConfigurator`, `check_run.py`, and the config page all use that image, tagged `tango-da-test:latest`. Compose treats an aggregator or a configurator as healthy once `DeviceProxy.ping()` succeeds. The database and TangoTest containers keep `tango_admin` from their own SKAO images.
+
+## When to pass `--build`
+
+`--build` rebuilds `tango-da-test:latest` before the containers start. The database, TangoTest, and dsconfig images are pulled by tag, so `--build` does not refresh them.
+
+The first `docker compose up` builds the device image because the tag is not there yet. `--build` is optional that once. After the tag exists, Compose reuses it. Pass `--build` when something that was copied into the image has changed: `Dockerfile`, `pyproject.toml`, `README.md`, or anything under `tangods_data_aggregator/`. That includes the device classes and the config page. Without `--build`, a container started from the old tag keeps running the old code.
+
+These files are mounted into the containers, so a change is visible without a rebuild: `tango.json`, `load-config.sh`, `run.json`, and `check_run.py`. A service that is already running still has to be recreated before it reads the new file. `./run.sh` always passes `--build`, so the check picks up source changes on its own.
 
 ## What the database is given
 
@@ -54,8 +64,6 @@ docker compose up -d --force-recreate load-config
 docker compose up -d --force-recreate tangotest aggregator configurator
 ```
 
-Run that from this directory, or pass `-f tests/integration/compose.yaml` from the repository root. Compose resolves the build context and the mounted files from the compose file's own directory.
-
 ## The run file
 
 `run.json` is mounted into the configurator at `/config/run.json`. It is the operator file, not a Tango database file. Each row is an alias, a device, an attribute, and the aggregator that records it.
@@ -70,10 +78,8 @@ The alias is the group name in the store. Poll and push both live under `data_re
 
 ## The check
 
-From the repository root:
-
 ```sh
-tests/integration/run.sh
+./run.sh
 ```
 
 The script drops the Compose project and its volumes, builds the image, and waits until every health check is green. It then checks two things the devices themselves do not report: the configurator process cannot see `/data`, and the aggregator can see `/data/demo`. After that it runs the `client` service, which is behind the Compose profile `check` and does not start with a plain `up`.
@@ -90,10 +96,10 @@ The script drops the Compose project and its volumes, builds the image, and wait
 
 On success the script removes the stack and the volumes, so the next run starts from an empty database and an empty data volume. On failure it leaves the stack up and prints the `docker compose logs` command.
 
-`POLL_PERIOD` and `RECORD_SECONDS` belong to the client container. A longer recording, from the repository root:
+`POLL_PERIOD` and `RECORD_SECONDS` belong to the client container. A longer recording:
 
 ```sh
-POLL_PERIOD=0.5 RECORD_SECONDS=10 docker compose -f tests/integration/compose.yaml --profile check run --rm client
+POLL_PERIOD=0.5 RECORD_SECONDS=10 docker compose --profile check run --rm client
 ```
 
 The stack has to be up already. `run.sh` does not take those variables, because it builds the `up` itself and then removes everything.
@@ -103,15 +109,15 @@ The stack has to be up already. `run.sh` does not take those variables, because 
 `run.sh` is the automated pass. To look at the devices, start the stack and stop before the check:
 
 ```sh
-docker compose -f tests/integration/compose.yaml up -d --build --wait
+docker compose up -d --build --wait
 ```
 
 `docker compose down` keeps both volumes. The next `up` keeps `last_run_number` and the run directories. `docker compose down -v` drops the database and the recorded runs.
 
-The run directory is inside the `rundata` volume. From the repository root:
+The run directory is inside the `rundata` volume:
 
 ```sh
-docker compose -f tests/integration/compose.yaml exec aggregator ls /data/demo
+docker compose exec aggregator ls /data/demo
 ```
 
 To drive a run from Jive, set these on `sys/configurator/1` and run the commands in order. `config_file` is the path inside the configurator container.
@@ -132,12 +138,12 @@ To drive a run from Jive, set these on `sys/configurator/1` and run the commands
 Jive has to be on `tango-da-test`, with the stack already up. From this directory:
 
 ```sh
-sudo ./jive.sh
+./jive.sh
 ```
 
 `./jive.sh` without `sudo` works when the current user can use the Docker socket and already owns the desktop session. With `sudo`, the script still runs the container as the desktop user, so the X authority file is the one Jive can read.
 
-The script runs `ska-tango-images-tango-jive:8.1.0` on `tango-da-test` with `TANGO_HOST=tango-db:12000`, and uses this desktop's display. `DISPLAY=:0` goes through XWayland. The same image contains Astor. This stack has no Starter, so Astor cannot start or stop these servers.
+The script runs `ska-tango-images-tango-jive:8.1.0` on `tango-da-test` with `TANGO_HOST=tango-db:12000`, and uses this desktop's display. `DISPLAY=:0` goes through XWayland.
 
 The devices to open are `sys/tg_test/1`, `sys/aggregator/1`, and `sys/configurator/1`.
 
@@ -145,26 +151,26 @@ The devices to open are `sys/tg_test/1`, `sys/aggregator/1`, and `sys/configurat
 
 `pytest` checks the page with a fake database. `run.sh` does not open it. On this stack the page runs in a container on `tango-da-test`, the same place Jive runs. Compose still publishes nothing. A `TANGO_HOST` set in a desktop shell does not reach `tango-db:12000`, and the devices answer on `tangotest`, `aggregator`, and `configurator`. Those names resolve through Docker's DNS on the bridge.
 
-The device image installs this repository with the `gui` extra, which is what provides the page. An image built before that extra was added has no page. From the repository root, build and leave the stack up:
+The device image installs this repository with the `gui` extra, which is what provides the page. An image built before that extra was added has no page. Build and leave the stack up:
 
 ```sh
-docker compose -f tests/integration/compose.yaml up -d --build --wait
+docker compose up -d --build --wait
 ```
 
-Then start the page. From this directory:
+Then start the page:
 
 ```sh
 ./configui.sh
 ```
 
-From the repository root that is `tests/integration/configui.sh`. The script runs `tango-da-test:latest` on `tango-da-test` with `TANGO_HOST=tango-db:12000`. It publishes the page on the host at <http://127.0.0.1:8765/>. `PORT` chooses another host port. Inside the container the process listens on `0.0.0.0` port 8765. `127.0.0.1` there is the container, so the browser on the desktop cannot open that address. The script mounts this directory at `/config`.
+The script runs `tango-da-test:latest` on `tango-da-test` with `TANGO_HOST=tango-db:12000`. It publishes the page on the host at <http://127.0.0.1:8765/>. `PORT` chooses another host port. Inside the container the process listens on `0.0.0.0` port 8765. `127.0.0.1` there is the container, so the browser on the desktop cannot open that address. The script mounts this directory at `/config`.
 
 A triangle opens a domain, a family, or a device. Attributes are leaves with a checkbox. Tick the ones you want, edit aliases and the aggregator in the selection table, and add every ticked row to the file in one step. Each alias is used once. `sys/tg_test/1` and `sys/aggregator/1` are exported. The aggregator list is `sys/aggregator/1`, marked exported. `short_scalar_ro` has `abs_change` set to 1 and is polled, so a change-event subscription succeeds and the page accepts it as push. Attributes left as the TangoTest image ships them have no threshold. Choosing push for one of those is refused, and the row stays on its previous list. Save runs the same subscription check for every push row.
 
-Load and Save use a path inside the page's container. `/config/run.json` is `run.json` in this directory, the file the configurator mounts at `/config/run.json`. Saving that path replaces the host file. Copy `run.json` first when the check should keep its original rows. The configurator holds the inode from when it started, so it keeps the previous text until it is recreated. From the repository root:
+Load and Save use a path inside the page's container. `/config/run.json` is `run.json` in this directory, the file the configurator mounts at `/config/run.json`. Saving that path replaces the host file. Copy `run.json` first when the check should keep its original rows. The configurator holds the inode from when it started, so it keeps the previous text until it is recreated:
 
 ```sh
-docker compose -f tests/integration/compose.yaml up -d --force-recreate configurator
+docker compose up -d --force-recreate configurator
 ```
 
 A different name under `/config` is written into this directory on the host. The configurator does not have that path. The only file it mounts is `/config/run.json`.

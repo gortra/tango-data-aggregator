@@ -1,7 +1,7 @@
 """NiceGUI page for the run-configuration builder.
 
 Imported only when the gui extra is installed. The catalog and the file
-rules live in :mod:`tango_da.configui` and do not import NiceGUI.
+rules live in :mod:`tangods_data_aggregator.configui` and do not import NiceGUI.
 """
 
 from __future__ import annotations
@@ -10,8 +10,8 @@ import asyncio
 
 from nicegui import run, ui
 
-from tango_da.config import parse_config
-from tango_da.configui import (
+from tangods_data_aggregator.config import parse_config
+from tangods_data_aggregator.configui import (
     SECTION_LABELS,
     ALIAS_PATTERNS,
     Catalog,
