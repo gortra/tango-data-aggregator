@@ -1,0 +1,206 @@
+# Integration stack for this package.
+# Project and bridge are both named tango-da-test.
+# Nothing is published on the host. TANGO_HOST inside the bridge is tango-db:12000.
+
+name: tango-da-test
+
+networks:
+  tango-da-test:
+    name: tango-da-test
+    driver: bridge
+
+volumes:
+  mariadb-data:
+  rundata:
+
+x-da-build: &da-build
+  context: ../..
+  dockerfile: tests/integration/Dockerfile
+
+services:
+  mariadb:
+    image: artefact.skao.int/ska-tango-images-tango-db:11.8.10
+    platform: linux/x86_64
+    networks: [tango-da-test]
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: tango
+      MYSQL_USER: tango
+      MYSQL_PASSWORD: tango
+    volumes:
+      - mariadb-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect"]
+      start_period: 40s
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  tango-db:
+    image: artefact.skao.int/ska-tango-images-tango-databaseds:5.31.0
+    platform: linux/x86_64
+    hostname: tango-db
+    networks: [tango-da-test]
+    environment:
+      TANGO_HOST: tango-db:12000
+      MYSQL_HOST: mariadb:3306
+      MYSQL_USER: tango
+      MYSQL_PASSWORD: tango
+      MYSQL_DATABASE: tango
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    command:
+      - "2"
+      - "-ORBendPoint"
+      - "giop:tcp::12000"
+      - "-ORBendPointPublish"
+      - "giop:tcp:tango-db:12000"
+    healthcheck:
+      test: ["CMD", "sh", "-c", "/usr/local/bin/tango_admin --ping-database || exit 1"]
+      start_period: 15s
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  load-config:
+    image: artefact.skao.int/ska-tango-images-tango-dsconfig:1.9.4
+    platform: linux/x86_64
+    entrypoint: ["/bin/sh", "/load-config.sh"]
+    volumes:
+      - ./load-config.sh:/load-config.sh:ro
+      - ./tango.json:/mnt/tango.json:ro
+    networks: [tango-da-test]
+    environment:
+      TANGO_HOST: tango-db:12000
+    depends_on:
+      tango-db:
+        condition: service_healthy
+    restart: "no"
+
+  prepare-data:
+    build: *da-build
+    image: tango-da-test:latest
+    platform: linux/x86_64
+    user: "0"
+    entrypoint: ["sh", "-c", "mkdir -p /data/demo && chmod 777 /data /data/demo"]
+    volumes:
+      - rundata:/data
+    networks: [tango-da-test]
+    restart: "no"
+
+  tangotest:
+    image: artefact.skao.int/ska-tango-images-tango-test:3.14.3
+    platform: linux/x86_64
+    hostname: tangotest
+    networks: [tango-da-test]
+    environment:
+      TANGO_HOST: tango-db:12000
+      TANGO_ZMQ_EVENT_PORT: "5556"
+      TANGO_ZMQ_HEARTBEAT_PORT: "5557"
+    depends_on:
+      tango-db:
+        condition: service_healthy
+      load-config:
+        condition: service_completed_successfully
+    command:
+      - test
+      - -ORBendPoint
+      - giop:tcp::45450
+      - -ORBendPointPublish
+      - giop:tcp:tangotest:45450
+    healthcheck:
+      test: ["CMD", "sh", "-c", "/usr/local/bin/tango_admin --ping-device sys/tg_test/1 || exit 1"]
+      start_period: 15s
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  aggregator:
+    build: *da-build
+    image: tango-da-test:latest
+    platform: linux/x86_64
+    hostname: aggregator
+    networks: [tango-da-test]
+    environment:
+      TANGO_HOST: tango-db:12000
+    volumes:
+      - rundata:/data
+    depends_on:
+      load-config:
+        condition: service_completed_successfully
+      prepare-data:
+        condition: service_completed_successfully
+      tangotest:
+        condition: service_healthy
+    entrypoint: ["python", "-m", "tangods_data_aggregator.DataAggregator"]
+    command:
+      - aggregator
+      - -ORBendPoint
+      - giop:tcp::45450
+      - -ORBendPointPublish
+      - giop:tcp:aggregator:45450
+    healthcheck:
+      test: ["CMD", "python", "-c", "import tango; tango.DeviceProxy('sys/aggregator/1').ping()"]
+      start_period: 20s
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  configurator:
+    build: *da-build
+    image: tango-da-test:latest
+    platform: linux/x86_64
+    hostname: configurator
+    networks: [tango-da-test]
+    environment:
+      TANGO_HOST: tango-db:12000
+    volumes:
+      - ./run.json:/config/run.json:ro
+    depends_on:
+      load-config:
+        condition: service_completed_successfully
+      aggregator:
+        condition: service_healthy
+    entrypoint: ["python", "-m", "tangods_data_aggregator.RunConfigurator"]
+    command:
+      - configurator
+      - -ORBendPoint
+      - giop:tcp::45450
+      - -ORBendPointPublish
+      - giop:tcp:configurator:45450
+    healthcheck:
+      test: ["CMD", "python", "-c", "import tango; tango.DeviceProxy('sys/configurator/1').ping()"]
+      start_period: 20s
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  client:
+    build: *da-build
+    image: tango-da-test:latest
+    platform: linux/x86_64
+    profiles: ["check"]
+    networks: [tango-da-test]
+    environment:
+      TANGO_HOST: tango-db:12000
+      RUN_ROOT: /data
+      CONFIG_FILE: /config/run.json
+      POLL_PERIOD: ${POLL_PERIOD:-1}
+      RECORD_SECONDS: ${RECORD_SECONDS:-3}
+    volumes:
+      - rundata:/data:ro
+      - ./run.json:/config/run.json:ro
+      - ./check_run.py:/check_run.py:ro
+    entrypoint: ["python", "/check_run.py"]
+    depends_on:
+      configurator:
+        condition: service_healthy
+      tangotest:
+        condition: service_healthy
+    restart: "no"

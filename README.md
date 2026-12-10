@@ -1,97 +1,174 @@
-Continuous data acquisition using Tango-Controls
-================================================
+# Tango Data Aggregator
 
-## Overview
-There are the two fundamentally different schemes of taking data:
+Python Tango device classes that record a chosen set of attributes for the length of a run and store the samples as Zarr.
 
-- polling: wait, take snapshot, repeat
-- event driven: receive data as soon as it is available
+## Tango Controls
 
-The former mechanism generates datasets that are relatively easy to analyze, since the structure is given by the data acquisition routine. There is an identical dimension to each data field in the dataset. Event driven acquisition on the other hand, produces labeled datasets (timestamps). The number of entries in a data field depends on the frequency the corresponding event is being triggered. The Analysis of such data typically requires multidimensional binning routines.
+[Tango Controls](https://tango-controls.readthedocs.io/) is a distributed control system for instruments and facilities. Equipment and services show up as **devices**. A client looks up a device by name, then reads attributes, writes attributes, or calls commands.
 
-Tango-Controls allows both types of data access. The polling mechanism, and the push mechanism. The core of the present package is a device class ("DataAggregator") that tracks a set of tango-attributes using any of the two aforementioned schemes. Another device class ("RunConfigurator") may be used to control a group of DataAggregators collectively. The package is inspired by the data acquisition scheme deployed at the EuropeanXFEL.
+A **device class** is the reusable definition of that behavior: the attributes, the commands, and the code behind them. A **device server** is the process that runs one or more classes. Each device in that process is one instance of a class. The instance has its own name, `domain/family/member`, and its own **properties**. The class is shared. The properties are what make one instance record one experiment and another record a different one.
+
+In a facility installation a Tango database records the servers, the device names, and the properties. Clients use a short name such as `sys/aggregator/1`. `TANGO_HOST` (usually `host:10000`) is how a process finds that database. The servers in this package are started that way. The database is part of a Tango installation, not of this package.
+
+## The classes in this package
+
+Tango Controls can deliver an attribute in two ways. A client can read it on a period, or the server can push a change event. `DataAggregator` records a chosen set of attributes either way. `RunConfigurator` is the device an operator drives. It can sit on a different host from the aggregators. One aggregator belongs to one configurator. Several configurators can run at once, each with its own aggregators, for different experiments. Several aggregators of one configurator may share a run, and each one writes only the attributes assigned to it.
+
+A run is stored as one Zarr store per aggregator:
+
+```
+<root>/<experiment>/run_<N>/<device name>.zarr
+```
+
+The administrator creates the experiment directory on the storage that aggregator can write. The configurator does not create it, and it does not need to see that disk. It keeps the run number, which only increases. There is no command to delete a run. Applying a configuration allocates the next number and tells each aggregator the experiment, the number, the poll period, and that aggregator's attributes. The aggregator creates `run_<N>` and, when recording starts, opens the store.
+
+`Stop` closes the store. It does not convert the data. A file in another format can be produced afterwards, from the Zarr store.
+
+Both device classes use asyncio. Reads and event subscriptions go through awaitable PyTango proxies, and Zarr writes run in a worker thread, so a slow sample does not stop the other devices in the same server from answering.
 
 ## Installation
 
-- Activate dedicated virtual environment
-- pip install .
+Python 3.11 or newer. The package depends on PyTango, NumPy, and Zarr 3. PyTango is the Tango binding and includes the Tango client library. NumPy is the array library the stores are built on. Zarr is the format of a run store.
 
-Dependencies are: PyTango, h5py and numpy
+A running configurator and its aggregators need a Tango database reachable through `TANGO_HOST`. The config page is a client of that same database. Neither the database nor Jive comes with this package.
+
+From a checkout of this repository:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install .
+```
+
+`pip install .` installs `tangods-data-aggregator` together with PyTango, NumPy, and Zarr. Use `pip install -e .` while you are changing the source, so a running server follows this checkout.
+
+The config page is optional, so the device servers stay free of it:
+
+```bash
+pip install '.[gui]'
+```
+
+Unit tests are the other extra. `pip install '.[tests]'` installs pytest. The commands are under Tests below.
+
+PyTango is also commonly installed from conda-forge (`conda install -c conda-forge pytango`), which is the usual way to get Jive and the other Tango tools as well. Activate that environment and run `pip install .` there.
+
+## Device properties
+
+Set these before the servers start.
+
+`RunConfigurator`:
+
+- `allowed_experiments`: names the operator is allowed to select. The experiment directory must already exist under each aggregator's root.
+- `allowed_aggregators`: device names of the data aggregators this configurator may drive. There is no default list. When the configuration file is read, every aggregator named in it has to be on this list. A device that is not is rejected, and the status names it. No run number is allocated.
+- `last_run_number`: the last allocated run. Optional, default 0, so the first run is 1. The device writes this property as it allocates runs. It survives a restart of the configurator.
+
+`DataAggregator`:
+
+- `root_directory`: the directory that contains the experiment directories on this host.
+- `buffer_size`: change-event queue length. Optional, default 1000. Events past this are dropped.
 
 ## Usage
 
-### 1: Start Tango device servers
+Set `TANGO_HOST` to the database these servers are registered in. The argument is the instance name from that registration. The two servers do not have to be on the same machine.
 
-    cd .tango_da/dserver
-    python DA.py <registered-server-instance>
-    python RunConfigurator.py <registered-server-instance>
+```bash
+python -m tangods_data_aggregator.DataAggregator <instance>
+python -m tangods_data_aggregator.RunConfigurator <instance>
+```
 
-### 2: Prepare a config file
+The operator sets three memorized attributes on the configurator:
 
-The Run Configurator reads a configuration file in json format that contains information about how the data should be tracked. A minimal config file might have the following entries:
+- `name_experiment`, which must be one of `allowed_experiments`
+- `config_file`, the JSON file below
+- `polling_period`, seconds between reads of the polled attributes
 
-    {
-       "attributes_run": [
-    
-          [
-             "status",
-             "sys/tg_test/1",
-             "status",
-             "<data-aggregator-x>"
-          ]
-    
-       ],
-    
-      "attributes_poll": [
-    
-          [
-             "spectrum-int",
-             "sys/tg_test/1",
-             "long_spectrum_ro",
-             "<data-aggregator-y>"
-          ]
-    
-       ],
-    
-      "attributes_push": [
-    
-          [
-             "wave",
-             "sys/tg_test/1",
-             "wave",
-             "<data-aggregator-x>"
-          ]
-    
-      ]
-    }
+Then:
 
-All attributes in the group "attributes_run" are being stored once when a measurement is being started. This is mainly used for static metadata like serial numbers of devices for example. Attributes in the group "attributes_poll" are being polled once per poll period. All attributes in the group "attributes_push" are expected to generate change events. The corresponding data aggregator subscribes to such events and stores all data it receives. In the example above, a device "<data-aggregator-x" would track the attribute "wave" of the device "sys/tg_test/1". When hundreds, or even thousands of attributes are being tracked, it makes sense to distribute the workload to several data aggregators.
+1. `InitializeNewRun()` loads the file, allocates the next run number, and sends each aggregator its assignment.
+2. `StartRecording()` starts every aggregator.
+3. `StopRecording()` stops them and closes the stores.
 
-### 3. Use the run configurator to initialize and start all data aggregators
+`LoadConfiguration()` and `ApplyConfiguration()` are the two halves of `InitializeNewRun()`. `LoadConfiguration()` checks the file. On success the status names each aggregator and how many run, poll, and push rows it received. The read-only `configuration` attribute is that accepted result, as JSON, one object per aggregator. A failed load leaves the attribute as it was and reports the reason in the status. `ApplyConfiguration()` sends those rows and always allocates a new number. An empty run is not reused.
 
-As a user it is not necessary to interact with a data-aggregator device. Use the run configurator instead. A run configurator has two mandatory device properties that have to be set before instantiation. The administrator has to define a root directory in which all data is being stored. Additionally, the administrator has to define a set of allowed names for experiments. A device of class RunConfigurator can then only be used to store runs within the context of certain experiments.
+If a start or a stop fails, the configurator stays in `FAULT` and the command reports the error. `StopRecording()` again, once the aggregators can be stopped, returns it to `ON`.
 
-Once the device is running, the user has to enter the name of an allowed experiment as well as a config file. Additionally, a meaningful poll period "for poll attributes" can be selected. The typical workflow is:
+### Configuration file
 
-1. InitializeNewRun() -> loads the config file and sends the corresponding information to each data aggregator. The run number is incremented by one.
-2. StartRecording() -> All data aggregators start recording data
-3. StopRecording() -> All data aggregators stop recording
+Each row is an alias, a device, an attribute, and the aggregator that records it. The alias is the name of the group in the store. The Docker stack loads `tests/integration/run.json`:
 
-### Additional information and comments
+```json
+{
+  "attributes_run": [
+    ["string_scalar", "sys/tg_test/1", "string_scalar", "sys/aggregator/1"]
+  ],
+  "attributes_poll": [
+    ["double_scalar", "sys/tg_test/1", "double_scalar", "sys/aggregator/1"]
+  ],
+  "attributes_push": [
+    ["short_scalar_ro", "sys/tg_test/1", "short_scalar_ro", "sys/aggregator/1"]
+  ]
+}
+```
 
-- Keep in mind python's global interpreter lock! While it is possible to run several devices on the same device-server, they are not actually running in parallel. If the processing time per cycle becomes too high, try running the data-aggregator devices on separate device servers. However, the typical limitation is network bandwidth rather than processing time.
-- The package was originally written at "INFICON", driven by the need to have a tool that would yield structured data. Following existing data formats was not a priority. This could of course be adapted in the future.
+- `attributes_run` is read once when recording starts. Use it for values that do not move during the run.
+- `attributes_poll` is read every poll period, from the device rather than from the Tango polling cache.
+- `attributes_push` must produce change events. The source attribute needs absolute or relative change thresholds, or the device has to push the events itself. An attribute that cannot be subscribed is named in the aggregator status and is left out of the store. The config page tries that subscription before it keeps a push row.
 
-## Further developments
+An alias appears once in the file, across every list and every aggregator. That name is how a series is found after the run. Two aggregators in one server, or on two hosts, receive only their own rows. Each of those aggregators has to be named in `allowed_aggregators`.
 
-- Adding alternatives to hdf5, like parquet or feather.
-- ...
+A browser page can build this file. It is the `gui` extra from Installation, so the device servers stay free of it:
 
-## what is Tango-Controls
+```bash
+python -m tangods_data_aggregator.configui
+```
 
-(from https://tango-controls.readthedocs.io/en/latest/overview/overview.html)
+Run that on a machine that can reach the control system, with `TANGO_HOST` set the same way as any other Tango client, and open <http://127.0.0.1:8765/>. `--host` and `--port` change the bind address; the default host is `127.0.0.1`. The tree opens one level at a time. Tick the attributes you want, edit their aliases and aggregator in the selection table, and add them to the file together. Save refuses a repeated alias, and a push row whose change-event subscription fails. The path you load or save is a path on that machine, the same path you will give the configurator as `config_file`. The page does not talk to `RunConfigurator` and does not start a run.
 
-Tango Controls is a toolkit for building distributed object based control systems. 
+### What is in the store
 
+```
+data_run/<alias>/timestamp
+data_run/<alias>/data
+data_recorded/<alias>/timestamp
+data_recorded/<alias>/data
+```
 
+`data_run` holds the run attributes, one sample each. `data_recorded` holds polled and push attributes. Both arrays grow on the first axis. A scalar is `(N,)`, a spectrum is `(N, length)`, an image is `(N, height, width)`. Timestamps are the attribute's own Tango time, in Unix seconds. Strings are variable-length text. A later sample whose shape does not match the first one is skipped and named in the status. A failed poll is a gap: that cycle has no sample. A push attribute with no events in a cycle is quiet, not an error.
 
+Store attributes include `time_start`, `time_stop`, `name_experiment`, `run_number`, `poll_period`, and `size_buffer_stream`. Each alias group has `attribute_id` and `attribute_type`.
+
+Zarr v3 shards the arrays, about 1 GB to a shard, so a fast scalar stream does not become one file per sample. Stopping and starting again in the same run reopens the store and appends. A new store belongs to a new run number.
+
+The poll loop aims at a fixed period. If one cycle runs long, the next one starts when it can, and the aggregator does not fire a burst to catch up.
+
+### Aggregator attributes
+
+`file_path` is the run directory. `file_name` is the store directory name, taken from the full device name so two devices that both end in `/1` do not collide. `file_size` is the store size in MB. `cycle_duration` is the smoothed processing time in ms. `buffer_load` is how full the fullest event queue was on the last cycle. `polling_period` is the period from the assignment.
+
+The configurator's `run_size` is the sum of those sizes. `run_duration` counts seconds since `StartRecording()` while the state is `RUNNING`. `run_number` is the last allocated number.
+
+## Tests
+
+### Unit tests
+
+```bash
+pip install '.[tests]'
+pytest
+```
+
+`pytest` collects `tests/unit` only.
+
+### Integration test (docker)
+
+The integration stack is a separate command, run from `tests/integration`. The Compose project and the bridge are both named `tango-da-test`. It starts a database, one TangoTest, one configurator, and one aggregator. The configurator does not see the data volume. The check records for a few seconds, opens the Zarr store, and then opens a second run.
+
+```bash
+cd tests/integration
+./run.sh
+```
+
+The check uses `run.json` in that directory, which records three attributes of `sys/tg_test/1`. How the stack is put together, how to leave it running, and how to open it in Jive are described in `tests/integration/README.md`.
+
+## License
+
+Copyright 2024-2026 Rafael Gort. This project is released under the GNU General Public License, version 3 or any later version. The license text is in `LICENSE`.
