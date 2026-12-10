@@ -363,6 +363,45 @@ def save_document(path: str | Path, document: dict) -> None:
         raise
 
 
+def resolve_document(config_dir: str | Path | None, name: str) -> Path:
+    """The file a load or save refers to.
+
+    Without ``config_dir`` the name is used as given. With it, the name is a
+    file in that directory: no other directory, ``.json`` added if missing.
+    """
+    text = (name or "").strip()
+    if not text:
+        raise ValueError("enter a file name")
+    if config_dir is None:
+        return Path(text)
+    root = Path(config_dir).resolve()
+    candidate = Path(text)
+    if candidate.is_absolute():
+        candidate = candidate.resolve()
+        if candidate.parent != root:
+            raise ValueError(f"files are kept in {root}")
+    else:
+        if len(candidate.parts) != 1 or text in (".", ".."):
+            raise ValueError(f"give a file name in {root}, without a directory")
+        candidate = root / candidate
+    if candidate.suffix.lower() != ".json":
+        candidate = candidate.with_name(candidate.name + ".json")
+    return candidate
+
+
+def list_documents(config_dir: str | Path | None) -> list[str]:
+    """Names of the JSON files in ``config_dir``."""
+    if config_dir is None:
+        return []
+    root = Path(config_dir)
+    if not root.is_dir():
+        return []
+    return sorted(
+        (item.name for item in root.iterdir() if item.is_file() and item.suffix.lower() == ".json"),
+        key=str.casefold,
+    )
+
+
 def load_document(path: str | Path) -> dict:
     """Read an operator file and refuse one :func:`parse_config` refuses."""
     try:
@@ -510,7 +549,19 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8765, help="bind port (default 8765)")
+    parser.add_argument(
+        "--config-dir",
+        help="keep the files in this directory: the page lists them and saves only there",
+    )
     args = parser.parse_args(argv)
+    if args.config_dir is not None and not os.path.isdir(args.config_dir):
+        sys.exit(f"--config-dir {args.config_dir} is not a directory")
+    if args.config_dir is None and args.host not in ("127.0.0.1", "localhost", "::1"):
+        print(
+            f"Warning: bound to {args.host} without --config-dir. "
+            "Anyone who reaches the page can save a file anywhere this process may write.",
+            file=sys.stderr,
+        )
     try:
         import nicegui  # noqa: F401
     except ImportError:
@@ -521,7 +572,7 @@ def main(argv: list[str] | None = None) -> None:
     import tango
     from tangods_data_aggregator.configui_page import run_page
 
-    run_page(Catalog(tango.Database(), tango.DeviceProxy), args.host, args.port)
+    run_page(Catalog(tango.Database(), tango.DeviceProxy), args.host, args.port, args.config_dir)
 
 
 if __name__ == "__main__":

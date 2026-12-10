@@ -471,3 +471,73 @@ def test_rows_round_trip_into_a_file_load_config_accepts(tmp_path):
     path = tmp_path / "from_rows.json"
     save_document(path, document_from_rows(rows))
     assert load_config(path) == parse_config(document)
+
+
+def test_files_stay_in_the_config_dir(tmp_path):
+    from tangods_data_aggregator.configui import list_documents, resolve_document
+
+    assert resolve_document(tmp_path, "run") == tmp_path.resolve() / "run.json"
+    assert resolve_document(tmp_path, " demo.json ") == tmp_path.resolve() / "demo.json"
+    assert resolve_document(tmp_path, str(tmp_path / "abs.json")) == tmp_path.resolve() / "abs.json"
+    for bad in ("../run.json", "sub/run.json", "/etc/run.json", "..", ""):
+        with pytest.raises(ValueError):
+            resolve_document(tmp_path, bad)
+    assert resolve_document(None, "/somewhere/run.json").as_posix() == "/somewhere/run.json"
+
+    (tmp_path / "b.json").write_text("{}")
+    (tmp_path / "A.JSON").write_text("{}")
+    (tmp_path / "notes.txt").write_text("")
+    (tmp_path / "dir.json").mkdir()
+    assert list_documents(tmp_path) == ["A.JSON", "b.json"]
+    assert list_documents(None) == []
+
+
+def test_save_marks_clean_and_checks_a_push_row_once(tmp_path):
+    pytest.importorskip("nicegui")
+    asyncio.run(_save_flow(tmp_path))
+
+
+async def _save_flow(tmp_path):
+    from nicegui.testing import user_simulation
+
+    from tangods_data_aggregator.configui_page import Page
+
+    catalog_page, _database, _recorder = catalog()
+    checked = []
+
+    def push_problem(device, attribute):
+        checked.append((device, attribute))
+        return ""
+
+    catalog_page.push_problem = push_problem
+    holder: dict = {}
+
+    def root():
+        holder["page"] = Page(catalog_page, str(tmp_path))
+        holder["page"].mount()
+
+    async with user_simulation(root) as user:
+        await user.open("/")
+        await user.should_see("Run configuration", retries=20)
+        page = holder["page"]
+        page.selection["sys/tg_test/1/double_scalar"] = {
+            "device": "sys/tg_test/1",
+            "attribute": "double_scalar",
+            "alias": "volts",
+            "aggregator": "sys/aggregator/1",
+            "section": "attributes_push",
+            "push_problem": "",
+        }
+        await page._add()
+        assert page.dirty
+        await user.should_see("Unsaved changes")
+        page.path.value = "first"
+        await page._save()
+        assert not page.dirty
+        saved = json.loads((tmp_path / "first.json").read_text())
+        assert saved["attributes_push"] == [["volts", "sys/tg_test/1", "double_scalar", "sys/aggregator/1"]]
+        assert checked == [("sys/tg_test/1", "double_scalar")]
+        page.path.value = "../escape"
+        await page._save()
+        assert "without a directory" in page.status.text
+        assert not (tmp_path.parent / "escape.json").exists()

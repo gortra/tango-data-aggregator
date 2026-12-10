@@ -19,7 +19,9 @@ from tangods_data_aggregator.configui import (
     addition_errors,
     alias_from_pattern,
     document_from_rows,
+    list_documents,
     load_document,
+    resolve_document,
     rows_from_document,
     save_document,
 )
@@ -28,10 +30,10 @@ _LIST_OPTIONS = {key: label for key, label in SECTION_LABELS.items()}
 _FILTERS = ("All", "Run", "Poll", "Push")
 
 
-def run_page(catalog: Catalog, host: str, port: int) -> None:
+def run_page(catalog: Catalog, host: str, port: int, config_dir: str | None = None) -> None:
     @ui.page("/")
     def index() -> None:
-        Page(catalog).mount()
+        Page(catalog, config_dir).mount()
 
     ui.run(
         host=host,
@@ -44,8 +46,12 @@ def run_page(catalog: Catalog, host: str, port: int) -> None:
 
 
 class Page:
-    def __init__(self, catalog: Catalog):
+    def __init__(self, catalog: Catalog, config_dir: str | None = None):
         self.catalog = catalog
+        self.config_dir = config_dir
+        self.dirty = False
+        self.loaded = None
+        self.push_ok: set[tuple[str, str]] = set()
         self._lock = asyncio.Lock()
         self._bulk = False
         self.selection: dict[str, dict] = {}
@@ -60,15 +66,26 @@ class Page:
         with ui.column().classes("w-full p-4 gap-3"):
             ui.label("Run configuration").classes("text-h5")
             with ui.row().classes("w-full items-end"):
-                self.path = ui.input("File on this host", placeholder="/config/run.json").props(
-                    "outlined dense"
-                ).classes("w-96")
+                if self.config_dir is None:
+                    self.path = ui.input("File on this host", placeholder="/config/run.json")
+                else:
+                    self.path = ui.input(
+                        f"File in {self.config_dir}",
+                        placeholder="run.json",
+                        autocomplete=list_documents(self.config_dir),
+                    )
+                self.path.props("outlined dense").classes("w-96")
                 ui.button("Load", on_click=self._load).props("outline")
                 ui.button("Save", on_click=self._save)
-            ui.label(
-                "The path is on the machine running this process, "
-                "the path the configurator will be given."
-            ).classes("text-caption text-grey-8")
+                self.dirty_label = ui.label("").classes("text-warning")
+            if self.config_dir is None:
+                hint = "The path is on the machine running this process, the path the configurator will be given."
+            else:
+                hint = (
+                    f"Files are kept in {self.config_dir} on the machine running this process. "
+                    "Type a name to start a new one."
+                )
+            ui.label(hint).classes("text-caption text-grey-8")
             self.status = ui.label("")
 
             with ui.row().classes("w-full items-start no-wrap gap-4"):
@@ -145,6 +162,25 @@ class Page:
         self.status.classes(remove="text-negative text-positive")
         if text:
             self.status.classes("text-negative" if bad else "text-positive")
+
+    def _set_dirty(self, dirty: bool = True) -> None:
+        self.dirty = dirty
+        self.dirty_label.set_text("Unsaved changes" if dirty else "")
+
+    async def _confirm(self, text: str, action: str) -> bool:
+        with ui.dialog() as dialog, ui.card():
+            ui.label(text)
+            with ui.row().classes("w-full justify-end"):
+                ui.button("Cancel", on_click=lambda: dialog.submit(False)).props("flat")
+                ui.button(action, on_click=lambda: dialog.submit(True)).props("color=negative")
+        try:
+            return bool(await dialog)
+        finally:
+            dialog.delete()
+
+    def _refresh_documents(self) -> None:
+        if self.config_dir is not None:
+            self.path.set_autocomplete(list_documents(self.config_dir))
 
     async def _load_aggregators(self) -> None:
         try:
@@ -484,13 +520,22 @@ class Page:
         self.selection.clear()
         self._rebuild_selection()
         self._rebuild_file()
+        self._set_dirty()
         self.set_status(f"Added {len(incoming)}.", False)
 
     async def _one_push(self, row: dict) -> str:
+        """Empty when the row can be a push row. A success is remembered for
+        this page, so Save does not subscribe to every push row again."""
+        key = (row["device"], row["attribute"])
+        if key in self.push_ok:
+            return ""
         try:
-            return await self.call(self.catalog.push_problem, row["device"], row["attribute"])
+            problem = await self.call(self.catalog.push_problem, row["device"], row["attribute"])
         except CatalogError as err:
             return str(err)
+        if not problem:
+            self.push_ok.add(key)
+        return problem
 
     async def _use_push(self, row: dict, sender) -> None:
         problem = await self._one_push(row)
@@ -548,6 +593,7 @@ class Page:
 
                     def store_alias(event, index=index):
                         self.file[index]["alias"] = event.value
+                        self._set_dirty()
 
                     alias.on_value_change(store_alias)
                     with ui.column().classes("gap-0"):
@@ -561,6 +607,7 @@ class Page:
 
                     def store_aggregator(event, index=index):
                         self.file[index]["aggregator"] = event.value or ""
+                        self._set_dirty()
 
                     aggregator.on_value_change(store_aggregator)
                     section = ui.select(
@@ -576,6 +623,7 @@ class Page:
                             return
                         self.file[index]["section"] = event.value
                         self.file[index]["push_problem"] = ""
+                        self._set_dirty()
                         self._clear_subscribe_status()
                         ui.timer(0.01, self._rebuild_file, once=True)
 
@@ -602,11 +650,13 @@ class Page:
             return
         row["push_problem"] = ""
         row["section"] = "attributes_push"
+        self._set_dirty()
         self._rebuild_file()
 
     def _remove(self, index: int) -> None:
         if 0 <= index < len(self.file):
             del self.file[index]
+            self._set_dirty()
         self._rebuild_file()
 
     async def _search(self, _event=None) -> None:
@@ -635,9 +685,14 @@ class Page:
         await self._fill(box, name)
 
     async def _load(self) -> None:
-        path = (self.path.value or "").strip()
-        if not path:
-            self.set_status("Enter a file path on this host.", True)
+        try:
+            path = resolve_document(self.config_dir, self.path.value or "")
+        except ValueError as err:
+            self.set_status(str(err), True)
+            return
+        if self.dirty and not await self._confirm(
+            f"The file table has unsaved changes. Load {path} and discard them?", "Discard"
+        ):
             return
         try:
             document = await run.io_bound(load_document, path)
@@ -645,13 +700,16 @@ class Page:
             self.set_status(str(err), True)
             return
         self.file[:] = rows_from_document(document)
+        self.loaded = path
+        self._set_dirty(False)
         self._rebuild_file()
         self.set_status(f"Loaded {len(self.file)} rows from {path}.", False)
 
     async def _save(self) -> None:
-        path = (self.path.value or "").strip()
-        if not path:
-            self.set_status("Enter a file path on this host.", True)
+        try:
+            path = resolve_document(self.config_dir, self.path.value or "")
+        except ValueError as err:
+            self.set_status(str(err), True)
             return
         document = document_from_rows(self.file)
         try:
@@ -668,9 +726,17 @@ class Page:
             self._clear_subscribe_status()
             self._rebuild_file()
             return
+        exists = await run.io_bound(path.exists)
+        if exists and path != self.loaded and not await self._confirm(
+            f"{path} exists and is not the file you loaded. Overwrite it?", "Overwrite"
+        ):
+            return
         try:
             await run.io_bound(save_document, path, document)
         except (OSError, ValueError) as err:
             self.set_status(str(err), True)
             return
+        self.loaded = path
+        self._set_dirty(False)
+        self._refresh_documents()
         self.set_status(f"Saved {path}.", False)

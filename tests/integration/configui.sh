@@ -17,7 +17,7 @@ if ! docker image inspect tango-da-test:latest >/dev/null 2>&1; then
 fi
 
 echo "Config builder at http://127.0.0.1:${port}/"
-echo "In the page, /config/run.json is ${here}/run.json"
+echo "In the page, run.json is ${here}/run.json"
 
 exec docker run --rm \
     --network tango-da-test \
@@ -25,4 +25,4 @@ exec docker run --rm \
     -e TANGO_HOST=tango-db:12000 \
     -v "${here}:/config" \
     tango-da-test:latest \
-    python -m tangods_data_aggregator.configui --host 0.0.0.0 --port 8765
+    python -m tangods_data_aggregator.configui --host 0.0.0.0 --port 8765 --config-dir /config
