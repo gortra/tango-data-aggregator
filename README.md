@@ -94,15 +94,15 @@ If a start or a stop fails, the configurator stays in `FAULT` and the command re
 
 ### Configuration file
 
-Each row is an alias, a device, an attribute, and the aggregator that records it. The alias is the name of the group in the store. `examples/lab.json` is a small file for the Docker test rig.
+Each row is an alias, a device, an attribute, and the aggregator that records it. The alias is the name of the group in the store. The Docker stack loads `tests/integration/run.json`:
 
 ```json
 {
   "attributes_run": [
-    ["voltage", "lab-c/power_supply/1", "voltage", "sys/aggregator/1"]
+    ["string_scalar", "sys/tg_test/1", "string_scalar", "sys/aggregator/1"]
   ],
   "attributes_poll": [
-    ["double_scalar", "sys/tg_test/2", "double_scalar", "sys/aggregator/1"]
+    ["double_scalar", "sys/tg_test/1", "double_scalar", "sys/aggregator/1"]
   ],
   "attributes_push": [
     ["short_scalar_ro", "sys/tg_test/1", "short_scalar_ro", "sys/aggregator/1"]
@@ -168,3 +168,7 @@ cd tests/integration
 ```
 
 The check uses `run.json` in that directory, which records three attributes of `sys/tg_test/1`. How the stack is put together, how to leave it running, and how to open it in Jive are described in `tests/integration/README.md`.
+
+## License
+
+Copyright 2024-2026 Rafael Gort. This project is released under the GNU General Public License, version 3 or any later version. The license text is in `LICENSE`.

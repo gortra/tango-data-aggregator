@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,23 +8,16 @@ version = "3.0"
 authors = [
     {name = "Rafael Gort", email = "rafael.gort@gmail.com"},
 ]
-maintainers = [
-  {name = "Rafael Gort", email = "rafael.gort@gmail.com"}
-]
-description="Tango Data Aggregator, a Python package for recording Tango attribute values"
+description = "Tango Data Aggregator, a Python package for recording Tango attribute values"
 readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "pytango",
     "numpy",
     "zarr>=3,<4",
 ]
-classifiers=[
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "Operating System :: Unix",
-]
-keywords= ["lib", "data-acquisition", "data-aggregator"]
 
 [project.optional-dependencies]
 tests = ["pytest"]
