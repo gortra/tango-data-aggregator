@@ -50,7 +50,13 @@ class FakeDatabase:
 
     def get_device_name(self, server_name, class_name):
         self.calls.append(("get_device_name", server_name, class_name))
+        if class_name == "RunConfigurator":
+            return ["sys/configurator/1"]
         return ["sys/aggregator/2", "sys/aggregator/1"]
+
+    def get_device_property(self, name, prop):
+        self.calls.append(("get_device_property", name, prop))
+        return {"allowed_aggregators": ["sys/aggregator/1"]}
 
     def command_inout(self, command, argin=None):
         self.calls.append((command, argin))
@@ -141,8 +147,8 @@ def test_tree_and_search_do_not_open_a_device_until_it_is_expanded():
 def test_aggregators_are_the_class_list_and_exported_ones_are_marked():
     page, database, recorder = catalog()
     assert page.aggregators() == [
-        {"name": "sys/aggregator/1", "exported": True},
-        {"name": "sys/aggregator/2", "exported": False},
+        {"name": "sys/aggregator/1", "exported": True, "allowed": True},
+        {"name": "sys/aggregator/2", "exported": False, "allowed": False},
     ]
     assert ("get_device_name", "*", "DataAggregator") in database.calls
     assert recorder.opened == []
@@ -541,3 +547,24 @@ async def _save_flow(tmp_path):
         await page._save()
         assert "without a directory" in page.status.text
         assert not (tmp_path.parent / "escape.json").exists()
+
+
+def test_sample_size_and_summaries():
+    from tangods_data_aggregator.configui import file_summary, repeated_attributes, sample_bytes, size_text
+
+    assert sample_bytes("DevDouble", "SCALAR", 1, 0) == 8
+    assert sample_bytes("DevShort", "SPECTRUM", 256, 0) == 512
+    assert sample_bytes("DevUShort", "IMAGE", 1024, 1024) == 2 << 20
+    assert sample_bytes("DevString", "SCALAR", 1, 0) is None
+    assert size_text(512) == "512 B"
+    assert size_text(2 << 20) == "2.0 MB"
+    rows = [
+        {"alias": "a", "device": "d/e/1", "attribute": "x", "aggregator": "agg/1", "section": "attributes_poll"},
+        {"alias": "b", "device": "d/e/1", "attribute": "y", "aggregator": "agg/1", "section": "attributes_push"},
+        {"alias": "c", "device": "d/e/1", "attribute": "z", "aggregator": "agg/2", "section": "attributes_poll"},
+    ]
+    assert file_summary(rows) == "3 rows. agg/1: poll 1, push 1; agg/2: poll 1"
+    assert file_summary([]) == "No rows yet"
+    again = [dict(rows[0], alias="a2", section="attributes_push")]
+    assert repeated_attributes(rows, again) == ["d/e/1/x is already in the file as 'a'"]
+    assert repeated_attributes(rows[:1], rows[1:]) == []

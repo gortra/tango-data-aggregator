@@ -14,11 +14,15 @@ from tangods_data_aggregator.config import parse_config
 from tangods_data_aggregator.configui import (
     SECTION_LABELS,
     ALIAS_PATTERNS,
+    LARGE_SAMPLE_BYTES,
     Catalog,
     CatalogError,
     addition_errors,
     alias_from_pattern,
     document_from_rows,
+    file_summary,
+    repeated_attributes,
+    size_text,
     list_documents,
     load_document,
     resolve_document,
@@ -61,6 +65,7 @@ class Page:
         self.fact_labels: dict[str, ui.label] = {}
         self.push_labels: dict[str, ui.label] = {}
         self.aggregator_options: dict[str, str] = {}
+        self.allowed: dict[str, bool | None] = {}
 
     def mount(self) -> None:
         with ui.column().classes("w-full p-4 gap-3"):
@@ -157,11 +162,11 @@ class Page:
         async with self._lock:
             return await run.io_bound(fn, *args)
 
-    def set_status(self, text: str, bad: bool = False) -> None:
+    def set_status(self, text: str, bad: bool = False, warn: bool = False) -> None:
         self.status.set_text(text)
-        self.status.classes(remove="text-negative text-positive")
+        self.status.classes(remove="text-negative text-positive text-warning")
         if text:
-            self.status.classes("text-negative" if bad else "text-positive")
+            self.status.classes("text-negative" if bad else "text-warning" if warn else "text-positive")
 
     def _set_dirty(self, dirty: bool = True) -> None:
         self.dirty = dirty
@@ -188,10 +193,13 @@ class Page:
         except CatalogError as err:
             self.set_status(str(err), True)
             return
-        self.aggregator_options = {
-            item["name"]: item["name"] + (" (exported)" if item["exported"] else " (not exported)")
-            for item in found
-        }
+        self.allowed = {item["name"]: item.get("allowed") for item in found}
+        self.aggregator_options = {}
+        for item in found:
+            notes = ["exported" if item["exported"] else "not exported"]
+            if item.get("allowed") is False:
+                notes.append("not in any allowed_aggregators")
+            self.aggregator_options[item["name"]] = f"{item['name']} ({', '.join(notes)})"
         first = next(iter(self.aggregator_options), None)
         self.agg_all.set_options(self.aggregator_options, value=first)
         for row in self.selection.values():
@@ -337,6 +345,7 @@ class Page:
                 abs_change=facts["abs_change"],
                 rel_change=facts["rel_change"],
                 change_event=facts["change_event"],
+                sample_bytes=facts.get("sample_bytes"),
                 error="",
             )
         label = self.fact_labels.get(key)
@@ -352,17 +361,24 @@ class Page:
         unit = row.get("unit") or "no unit"
         abs_change = row.get("abs_change") or "unset"
         rel_change = row.get("rel_change") or "unset"
+        size = f"up to {size_text(row.get('sample_bytes'))} per sample"
+        if self._large(row):
+            size += ", larger than this recorder is meant for"
         return (
-            f"{row.get('type') or 'type ?'} · {row.get('format') or 'format ?'} · {unit}"
+            f"{row.get('type') or 'type ?'} · {row.get('format') or 'format ?'} · {unit} · {size}"
             f" · abs_change {abs_change} · rel_change {rel_change} · {event}"
         )
+
+    @staticmethod
+    def _large(row: dict) -> bool:
+        return (row.get("sample_bytes") or 0) >= LARGE_SAMPLE_BYTES
 
     def _paint_facts(self, label, row: dict) -> None:
         label.set_text(self._fact_text(row))
         label.classes(remove="text-warning text-negative text-grey-8")
         if row.get("error"):
             label.classes("text-negative")
-        elif row.get("change_event") is False:
+        elif row.get("change_event") is False or self._large(row):
             label.classes("text-warning")
         else:
             label.classes("text-grey-8")
@@ -508,6 +524,11 @@ class Page:
             self.set_status("; ".join(problems), True)
         if problems or push_refused:
             return
+        notes = repeated_attributes(self.file, incoming)
+        refused_by = sorted({
+            row["aggregator"] for row in incoming if self.allowed.get(row["aggregator"]) is False
+        })
+        notes.extend(f"{name} is not in any configurator's allowed_aggregators" for name in refused_by)
         for row in incoming:
             self.file.append({
                 "alias": row["alias"].strip(),
@@ -521,7 +542,10 @@ class Page:
         self._rebuild_selection()
         self._rebuild_file()
         self._set_dirty()
-        self.set_status(f"Added {len(incoming)}.", False)
+        if notes:
+            self.set_status(f"Added {len(incoming)}. Note: " + "; ".join(notes), warn=True)
+        else:
+            self.set_status(f"Added {len(incoming)}.", False)
 
     async def _one_push(self, row: dict) -> str:
         """Empty when the row can be a push row. A success is remembered for
@@ -578,7 +602,7 @@ class Page:
     def _rebuild_file(self, _event=None) -> None:
         self.file_box.clear()
         visible = self._filtered_file()
-        self.file_count.set_text(f"{len(self.file)} rows" if self.file else "No rows yet")
+        self.file_count.set_text(file_summary(self.file))
         with self.file_box:
             if not visible:
                 ui.label("None").classes("text-grey-7")

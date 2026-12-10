@@ -21,6 +21,14 @@ _UNSET_TEXT = {"", "not specified", "nan", "none"}
 _NOT_SPECIFIED = re.compile(r"not\s+specified", re.IGNORECASE)
 
 
+_ITEM_BYTES = {
+    "DevBoolean": 1, "DevUChar": 1, "DevShort": 2, "DevUShort": 2, "DevEnum": 2,
+    "DevLong": 4, "DevULong": 4, "DevFloat": 4, "DevState": 4,
+    "DevLong64": 8, "DevULong64": 8, "DevDouble": 8,
+}
+LARGE_SAMPLE_BYTES = 1 << 20
+
+
 class CatalogError(Exception):
     """The database or a device could not answer the page."""
 
@@ -200,6 +208,12 @@ class Catalog:
             "abs_change": _threshold_text(abs_change),
             "rel_change": _threshold_text(rel_change),
             "change_event": change_events_configured(abs_change, rel_change),
+            "sample_bytes": sample_bytes(
+                _type_name(getattr(info, "data_type", "")),
+                _label(getattr(info, "data_format", "")),
+                getattr(info, "max_dim_x", 0),
+                getattr(info, "max_dim_y", 0),
+            ),
         }
 
     def push_problem(self, device: str, attribute: str) -> str:
@@ -229,16 +243,40 @@ class Catalog:
         return ""
 
     def aggregators(self) -> list[dict]:
-        """Devices of class ``DataAggregator``. Exported ones are marked."""
+        """Devices of class ``DataAggregator``. Exported ones are marked.
+
+        ``allowed`` is whether any ``RunConfigurator`` lists the device in
+        ``allowed_aggregators``, or ``None`` when no configurator is
+        registered.
+        """
         names = _db_strings(self._db.get_device_name("*", "DataAggregator"))
+        permitted = self._permitted_aggregators()
         rows = []
         for name in sorted(set(names), key=str.casefold):
             try:
                 info = self._db.get_device_info(name)
             except Exception as err:
                 raise CatalogError(f"could not read {name} from the database: {err}") from err
-            rows.append({"name": name, "exported": _is_exported(info)})
+            allowed = None if permitted is None else name.casefold() in permitted
+            rows.append({"name": name, "exported": _is_exported(info), "allowed": allowed})
         return rows
+
+    def _permitted_aggregators(self) -> set[str] | None:
+        try:
+            configurators = _db_strings(self._db.get_device_name("*", "RunConfigurator"))
+        except Exception as err:
+            raise CatalogError(f"could not list configurators: {err}") from err
+        if not configurators:
+            return None
+        permitted = set()
+        for name in configurators:
+            try:
+                found = self._db.get_device_property(name, "allowed_aggregators")
+            except Exception as err:
+                raise CatalogError(f"could not read allowed_aggregators of {name}: {err}") from err
+            values = found.get("allowed_aggregators", []) if isinstance(found, dict) else found
+            permitted.update(item.casefold() for item in _db_strings(values))
+        return permitted
 
     def _device_children(self, device: str) -> dict:
         proxy = self._exported_proxy(device)
@@ -344,6 +382,72 @@ def _change_values(info) -> tuple[object, object]:
     if change is None:
         return "", ""
     return getattr(change, "abs_change", ""), getattr(change, "rel_change", "")
+
+
+def sample_bytes(type_name: str, data_format: str, dim_x, dim_y) -> int | None:
+    """Largest size of one sample, from the type and the maximum dimensions.
+
+    ``None`` for strings and unknown types.
+    """
+    item = _ITEM_BYTES.get(type_name)
+    if item is None:
+        return None
+    try:
+        x, y = max(int(dim_x or 0), 1), max(int(dim_y or 0), 1)
+    except (TypeError, ValueError):
+        return None
+    form = (data_format or "").upper()
+    if form == "SPECTRUM":
+        return item * x
+    if form == "IMAGE":
+        return item * x * y
+    return item
+
+
+def size_text(nbytes: int | None) -> str:
+    if nbytes is None:
+        return "size unknown"
+    for unit, scale in (("MB", 1 << 20), ("kB", 1 << 10)):
+        if nbytes >= scale:
+            return f"{nbytes / scale:.1f} {unit}"
+    return f"{nbytes} B"
+
+
+def file_summary(rows: list[dict]) -> str:
+    """Row count per aggregator and list, for the file table."""
+    if not rows:
+        return "No rows yet"
+    counts: dict[str, dict[str, int]] = {}
+    for row in rows:
+        per = counts.setdefault(row.get("aggregator") or "no aggregator", {})
+        per[row["section"]] = per.get(row["section"], 0) + 1
+    parts = []
+    for name in sorted(counts, key=str.casefold):
+        per = counts[name]
+        lists = ", ".join(
+            f"{SECTION_LABELS[section].lower()} {per[section]}" for section in SECTIONS if section in per
+        )
+        parts.append(f"{name}: {lists}")
+    return f"{len(rows)} rows. " + "; ".join(parts)
+
+
+def repeated_attributes(existing: list[dict], incoming: list[dict]) -> list[str]:
+    """Notes for attributes that would be in the file more than once.
+
+    Allowed, for example the same attribute as poll and as push, but most
+    often a mistake.
+    """
+    seen: dict[str, str] = {}
+    for row in existing:
+        seen.setdefault(f"{row['device']}/{row['attribute']}", str(row.get("alias", "")))
+    notes = []
+    for row in incoming:
+        name = f"{row['device']}/{row['attribute']}"
+        if name in seen:
+            notes.append(f"{name} is already in the file as {seen[name]!r}")
+        else:
+            seen[name] = str(row.get("alias", ""))
+    return notes
 
 
 def save_document(path: str | Path, document: dict) -> None:
