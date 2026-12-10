@@ -133,13 +133,15 @@ data_recorded/<alias>/timestamp
 data_recorded/<alias>/data
 ```
 
-`data_run` holds the run attributes, one sample each. `data_recorded` holds polled and push attributes. Both arrays grow on the first axis. A scalar is `(N,)`, a spectrum is `(N, length)`, an image is `(N, height, width)`. Timestamps are the attribute's own Tango time, in Unix seconds. Strings are variable-length text. A later sample whose shape does not match the first one is skipped and named in the status. A failed poll is a gap: that cycle has no sample. A push attribute with no events in a cycle is quiet, not an error.
+`data_run` holds the run attributes, one sample each. `data_recorded` holds polled and push attributes. Both arrays grow on the first axis. A scalar is `(N,)`, a spectrum is `(N, length)`, an image is `(N, height, width)`. Timestamps are the attribute's own Tango time, in Unix seconds. The series stay separate so that, after the run, they can be sorted against each other by those timestamps. Strings are variable-length text. A later sample whose shape does not match the first one is skipped and named in the status. A failed poll is a gap: that cycle has no sample. A push attribute with no events in a cycle is quiet, not an error.
 
 Store attributes include `time_start`, `time_stop`, `name_experiment`, `run_number`, `poll_period`, and `size_buffer_stream`. Each alias group has `attribute_id` and `attribute_type`.
 
 Zarr v3 shards the arrays, about 1 GB to a shard, so a fast scalar stream does not become one file per sample. Stopping and starting again in the same run reopens the store and appends. A new store belongs to a new run number.
 
 The poll loop aims at a fixed period. If one cycle runs long, the next one starts when it can, and the aggregator does not fire a burst to catch up.
+
+Another point about the post-run data sorting is worth mentioning. Each timestamp is the clock of the device server that produced the attribute. With NTP on the same network, comparison between the stamps is good on the order of milliseconds.
 
 ### Aggregator attributes
 
