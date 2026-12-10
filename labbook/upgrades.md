@@ -1,0 +1,82 @@
+# Upgrades
+
+Review of v3.0 and the changes agreed on 10 December 2026. Nothing here is implemented yet.
+
+## Scope of the data rates
+
+The aggregator is for the rates a normal Tango system produces. A typical setup is a few aggregators that together record about 100 run attributes, about 100 polled attributes at 1 to 3 s, and about 20 pushed attributes with events every 15 to 150 ms. Most of these are scalars and spectra. Images are small, in the range of the TangoTest images (50 by 50 here).
+
+Large images at a high frame rate are out of scope. An earlier attempt with a fast camera was at the limit of what the interfaces could carry. Those images belong on the detector's own server, for example LImA, which writes them itself. A run can record the file name and frame number from that server instead of the pixels.
+
+## 1. Store write path
+
+The store currently uses Zarr 3 shards of about 1 GB. A shard is one file, and an update to a shard that is not full rewrites the whole file. The aggregator appends every cycle, so each append rewrites everything that series has written since its current shard began. The cost grows with the length of the run. A scalar series never fills a 1 GB shard. A long run should show `cycle_duration` climbing.
+
+Smaller shards reduce how much is rewritten, but it still happens every cycle. The fix is in the write path:
+
+- No sharding. The chunk is the file. Each series gets a chunk of fixed byte size, for example 16 to 64 MB. `_chunking` already sizes chunks by bytes.
+- Each series keeps its current chunk in memory and writes it once when it is full. A finished chunk is never touched again.
+- Every N seconds, and at `Stop`, the partial last chunk is written. That rewrites one small file per series. A crash loses at most N seconds.
+- Two device properties, for example `chunk_size_mb` and `flush_interval` (default about 10 s).
+- Memory is about the number of series times the chunk size. Twenty fast series at 16 MB is about 320 MB. Report it, the way `buffer_load` reports the event queue.
+
+Example: a 1000-point double spectrum pushed every 15 ms is about 0.5 MB/s, about 2 GB per hour. With 16 MB chunks that is about 120 files per hour for that series. The 1 GB file limit from the HDF5 version becomes the chunk size. The store is a directory and has no single large file.
+
+Reading a run while it is written becomes possible:
+
+- Finished chunks do not change.
+- The array length is in a small metadata file. A reader has to reopen the array to see new samples.
+- `timestamp` and `data` are written one after the other. A reader stops at the shorter of the two. The store should write `data` before `timestamp`, or check both lengths when it reopens.
+- The partial chunk is rewritten on each flush. Check whether Zarr's local store writes through a temporary file and a rename. If not, the aggregator should, so a reader never sees half a file.
+
+`buffer_size` counts events, not bytes. That is acceptable for small images, but it should be documented. A queue of 1000 events of a 1 MB image is 1 GB.
+
+### Measurement first
+
+A script under `tests/benchmark/`, not collected by `pytest`, with no Tango. It feeds `RunStore` synthetic NumPy data in the aggregator's append pattern:
+
+- a scalar every 1 s
+- a 1000-point double spectrum every 15 ms
+- a 50 by 50 image at the TangoTest rates
+
+For each series, as the run grows: time per append, bytes actually written (from `/proc/self/io`), number of files, memory. Then the same data through a buffered whole-chunk version. Run it on the disk a recording would use. The numbers set the default chunk size and flush interval.
+
+## 2. A failed load locks the configurator
+
+A bad `config_file`, or an apply error, sets `RunConfigurator` to `FAULT`. `LoadConfiguration`, `ApplyConfiguration`, and `InitializeNewRun` are only allowed in `ON`, so the operator has to call `StopRecording` or `Init` before trying again. A load error is an operator mistake. Keep the state `ON` and put the error in the status. The README describes a failed load without mentioning `FAULT`.
+
+## 3. Polled reads one after another
+
+`_cycle` awaits each `read_attribute` in turn. With 100 polled attributes on several hosts, a cycle is the sum of the round trips, and the samples of one cycle are spread over that time. Read them together with `asyncio.gather`.
+
+## 4. Aggregator details
+
+- `file_size` walks the whole store directory every cycle. Every few seconds is enough.
+- `buffer_load` counts the samples kept, not the events that arrived. Error events are left out, so it reads low.
+- Attribute quality is dropped. `ATTR_INVALID` becomes a gap, which is fine. `ATTR_ALARM` and `ATTR_WARNING` are stored with no mark. Add a quality array next to `timestamp`.
+- An enum is stored as its integer. Put the labels in the group attributes.
+
+## 5. Configurator details
+
+- An apply that fails part-way still uses the run number. The aggregators that accepted the assignment have already created `run_<N>`. Say so in the README.
+- `run_size` raises when one aggregator does not answer. Skip it, or return what is known.
+- In `InitializeNewRun`, `if self.get_state() == FAULT: return` never runs. `_load_config` raises first.
+
+## 6. Structure
+
+- `_wait` and the `ON` state check are written in both device modules. Share them.
+- `__init__.py` imports both device classes. Importing the config module, which the config page does, loads PyTango and Zarr.
+- The section-to-kind mapping is in `DataAggregator.py`, and the same strings are checked again in `store.py`.
+
+## 7. Tests and CI
+
+The unit tests cover config parsing, the store, and run numbering. Nothing tests the device state handling: recovery from `FAULT`, a partial apply, a stop timeout. PyTango's `DeviceTestContext` and `MultiDeviceTestContext` run both classes without a database. Item 2 should get its regression test there.
+
+No CI yet. Add a GitHub Actions job that runs `pytest` before the repository is public.
+
+## Order
+
+1. Benchmark, then the new write path (item 1).
+2. Configurator recovery (item 2).
+3. Concurrent polling (item 3).
+4. The rest.
