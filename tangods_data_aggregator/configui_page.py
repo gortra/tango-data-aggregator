@@ -32,6 +32,7 @@ from tangods_data_aggregator.configui import (
 
 _LIST_OPTIONS = {key: label for key, label in SECTION_LABELS.items()}
 _FILTERS = ("All", "Run", "Poll", "Push")
+_SORTS = {"file": "File order", "alias": "Alias", "attribute": "Attribute", "aggregator": "Aggregator"}
 
 
 def run_page(catalog: Catalog, host: str, port: int, config_dir: str | None = None) -> None:
@@ -66,6 +67,7 @@ class Page:
         self.push_labels: dict[str, ui.label] = {}
         self.aggregator_options: dict[str, str] = {}
         self.allowed: dict[str, bool | None] = {}
+        self._rebuilding = False
 
     def mount(self) -> None:
         with ui.column().classes("w-full p-4 gap-3"):
@@ -145,7 +147,14 @@ class Page:
                             "Poll rows are read every polling_period on the configurator. "
                             "That period is a memorized attribute and is not stored in this file."
                         ).classes("text-caption text-grey-8")
-                        self.file_filter = ui.toggle(list(_FILTERS), value="All", on_change=self._rebuild_file)
+                        with ui.row().classes("items-center gap-2"):
+                            self.file_filter = ui.toggle(list(_FILTERS), value="All", on_change=self._rebuild_file)
+                            self.file_aggregator = ui.select(
+                                {"": "All aggregators"}, value="", on_change=self._rebuild_file,
+                            ).props("outlined dense").classes("w-64")
+                            self.file_sort = ui.select(
+                                _SORTS, value="file", label="Order", on_change=self._rebuild_file,
+                            ).props("outlined dense").classes("w-40")
                         self.file_count = ui.label("").classes("text-caption")
                         with ui.scroll_area().classes("w-full").style("height: 40vh"):
                             self.file_box = ui.column().classes("w-full")
@@ -561,23 +570,32 @@ class Page:
             self.push_ok.add(key)
         return problem
 
-    async def _use_push(self, row: dict, sender) -> None:
+    async def _try_push(self, row: dict, sender) -> bool | None:
+        """Move ``row`` to push if its subscription succeeds.
+
+        ``None`` when the operator chose another list meanwhile.
+        """
         problem = await self._one_push(row)
         try:
             still_push = sender.value == "attributes_push"
         except Exception:
-            return
+            return None
         if not still_push:
-            return
+            return None
+        row["push_problem"] = problem
         if problem:
-            row["push_problem"] = problem
-            self._paint_push_row(row)
             self._clear_subscribe_status()
-            sender.set_value(row["section"])
-            return
-        row["push_problem"] = ""
-        self._paint_push_row(row)
+            return False
         row["section"] = "attributes_push"
+        return True
+
+    async def _use_push(self, row: dict, sender) -> None:
+        moved = await self._try_push(row, sender)
+        if moved is None:
+            return
+        self._paint_push_row(row)
+        if not moved:
+            sender.set_value(row["section"])
 
     def _clear_ticks(self) -> None:
         self._bulk = True
@@ -592,14 +610,37 @@ class Page:
 
     def _filtered_file(self) -> list[tuple[int, dict]]:
         chosen = self.file_filter.value
+        aggregator = self.file_aggregator.value or ""
         rows = []
         for index, row in enumerate(self.file):
             if chosen != "All" and SECTION_LABELS.get(row["section"]) != chosen:
                 continue
+            if aggregator and row["aggregator"] != aggregator:
+                continue
             rows.append((index, row))
+        order = self.file_sort.value
+        if order == "alias":
+            rows.sort(key=lambda item: item[1]["alias"].casefold())
+        elif order == "attribute":
+            rows.sort(key=lambda item: f"{item[1]['device']}/{item[1]['attribute']}".casefold())
+        elif order == "aggregator":
+            rows.sort(key=lambda item: (item[1]["aggregator"].casefold(), item[1]["alias"].casefold()))
         return rows
 
+    def _sync_file_aggregators(self) -> None:
+        names = sorted({row["aggregator"] for row in self.file if row["aggregator"]}, key=str.casefold)
+        options = {"": "All aggregators", **{name: name for name in names}}
+        value = self.file_aggregator.value if self.file_aggregator.value in options else ""
+        self.file_aggregator.set_options(options, value=value)
+
     def _rebuild_file(self, _event=None) -> None:
+        if self._rebuilding:
+            return
+        self._rebuilding = True
+        try:
+            self._sync_file_aggregators()
+        finally:
+            self._rebuilding = False
         self.file_box.clear()
         visible = self._filtered_file()
         self.file_count.set_text(file_summary(self.file))
@@ -659,22 +700,11 @@ class Page:
     async def _use_push_file(self, index: int, sender) -> None:
         if not 0 <= index < len(self.file):
             return
-        row = self.file[index]
-        problem = await self._one_push(row)
-        try:
-            still_push = sender.value == "attributes_push"
-        except Exception:
+        moved = await self._try_push(self.file[index], sender)
+        if moved is None:
             return
-        if not still_push:
-            return
-        if problem:
-            row["push_problem"] = problem
-            self._clear_subscribe_status()
-            self._rebuild_file()
-            return
-        row["push_problem"] = ""
-        row["section"] = "attributes_push"
-        self._set_dirty()
+        if moved:
+            self._set_dirty()
         self._rebuild_file()
 
     def _remove(self, index: int) -> None:

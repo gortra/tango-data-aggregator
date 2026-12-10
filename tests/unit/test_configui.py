@@ -568,3 +568,42 @@ def test_sample_size_and_summaries():
     again = [dict(rows[0], alias="a2", section="attributes_push")]
     assert repeated_attributes(rows, again) == ["d/e/1/x is already in the file as 'a'"]
     assert repeated_attributes(rows[:1], rows[1:]) == []
+
+
+def test_file_table_filters_by_aggregator_and_sorts():
+    pytest.importorskip("nicegui")
+    asyncio.run(_filter_flow())
+
+
+async def _filter_flow():
+    from nicegui.testing import user_simulation
+
+    from tangods_data_aggregator.configui_page import Page
+
+    catalog_page, _database, _recorder = catalog()
+    holder: dict = {}
+
+    def root():
+        holder["page"] = Page(catalog_page)
+        holder["page"].mount()
+
+    async with user_simulation(root) as user:
+        await user.open("/")
+        await user.should_see("Run configuration", retries=20)
+        page = holder["page"]
+        page.file[:] = [
+            {"alias": "zeta", "device": "d/e/1", "attribute": "a", "aggregator": "agg/1", "section": "attributes_poll"},
+            {"alias": "alpha", "device": "d/e/1", "attribute": "b", "aggregator": "agg/2", "section": "attributes_poll"},
+            {"alias": "mid", "device": "d/e/1", "attribute": "c", "aggregator": "agg/1", "section": "attributes_push"},
+        ]
+        page._rebuild_file()
+        assert set(page.file_aggregator.options) == {"", "agg/1", "agg/2"}
+        page.file_aggregator.value = "agg/1"
+        assert [row["alias"] for _, row in page._filtered_file()] == ["zeta", "mid"]
+        page.file_sort.value = "alias"
+        assert [row["alias"] for _, row in page._filtered_file()] == ["mid", "zeta"]
+        page.file[:] = page.file[1:2]
+        page._rebuild_file()
+        assert page.file_aggregator.value == ""
+        assert len(page.file_box.default_slot.children) == 1
+        await user.should_see("1 rows. agg/2: poll 1")
