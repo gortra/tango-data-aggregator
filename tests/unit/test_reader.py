@@ -227,6 +227,132 @@ def test_reader_stops_at_the_shortest_array(run_dir):
     assert len(data) == len(times) == len(quality) == len(CURRENT_TIMES)
 
 
+def _datetimes(seconds):
+    return (np.asarray(seconds) * 1e9).astype("int64").astype("datetime64[ns]")
+
+
+def test_get_array_scalar_has_time_and_quality(run_dir):
+    array = tda.open_run(run_dir).get_array("current")
+    assert array.name == "current"
+    assert array.dims == ("time",)
+    assert array.time.values.tolist() == _datetimes(CURRENT_TIMES).tolist()
+    assert array.quality.dims == ("time",)
+    assert array[array.quality == 0].values.tolist() == [0.0, 1.0, 3.0, 4.0, 5.0, 6.0]
+    assert array.attrs["attribute_id"] == "lab/ps/1/current"
+    assert array.attrs["attribute_type"] == "poll_attribute"
+    assert array.attrs["store"] == "sys_aggregator_1"
+    sorted_back = array.sortby("time", ascending=False)
+    assert sorted_back.quality.values.tolist()[-3] == 4
+    assert (array.time.values.astype("int64") / 1e9).tolist() == CURRENT_TIMES
+
+
+def test_get_array_without_quality(run_dir):
+    assert "quality" not in tda.open_run(run_dir).get_array("current", quality=False).coords
+
+
+def test_get_array_keeps_spectrum_and_image_axes(run_dir):
+    run = tda.open_run(run_dir)
+    spectrum = run.get_array("spectrum")
+    assert spectrum.dims == ("time", "x") and spectrum.dtype == np.int16
+    image = run.get_array("image")
+    assert image.dims == ("time", "y", "x") and image.shape == (4, 2, 3)
+    assert image.isel(time=2).values.tolist() == (IMAGE + 2).tolist()
+
+
+def test_get_array_enum_and_strings(run_dir):
+    run = tda.open_run(run_dir)
+    mode = run.get_array("mode")
+    assert mode.values.tolist() == [0, 1]
+    assert mode.attrs["enum_labels"] == ["off", "on"]
+    message = run.get_array("message")
+    assert message.values.tolist() == ["start", "running"]
+    assert message.quality.values.tolist() == [0, 2]
+
+
+def test_get_array_lazy_and_time_window(run_dir):
+    run = tda.open_run(run_dir).select_time(102.0, 106.0)
+    lazy = run.get_array("image", lazy=True)
+    assert type(lazy.data).__module__.startswith("dask")
+    assert lazy.compute().values.tolist() == [(IMAGE + 1).tolist(), (IMAGE + 2).tolist()]
+    assert run.get_array("current").values.tolist() == [2.0, 3.0, 4.0]
+
+
+def test_get_series(run_dir):
+    run = tda.open_run(run_dir)
+    series = run.get_series("pressure")
+    assert series.name == "pressure"
+    assert series.index.name == "time"
+    assert series.dtype == np.float32
+    assert series.index.values.tolist() == _datetimes([100.25, 101.25, 102.25, 103.25, 104.25]).tolist()
+    assert run.get_series("message").tolist() == ["start", "running"]
+    with pytest.raises(ValueError, match="get_array"):
+        run.get_series("image")
+
+
+def test_get_dataframe_joins_on_time(run_dir):
+    run = tda.open_run(run_dir)
+    frame = run.get_dataframe(["current", "pressure", "mode"])
+    assert list(frame.columns) == ["current", "pressure", "mode"]
+    assert frame.index.is_monotonic_increasing
+    assert len(frame) == len(set(CURRENT_TIMES) | {100.25, 101.25, 102.25, 103.25, 104.25})
+    assert np.isnan(frame.loc[_datetimes([100.25])[0], "current"])
+    assert frame["current"].count() == len(CURRENT_TIMES)
+    assert frame.loc[_datetimes([104.0])[0], "mode"] == 1
+
+
+def test_get_dataframe_defaults_to_scalar_recorded_series(run_dir):
+    frame = tda.open_run(run_dir).select_time(None, 103.0).get_dataframe()
+    assert sorted(frame.columns) == ["current", "message", "mode", "pressure"]
+    assert frame.index.max() < _datetimes([103.0])[0]
+
+
+def test_get_dataframe_keeps_last_of_equal_times(tmp_path):
+    directory = tmp_path / "run_1"
+    directory.mkdir()
+    store = _write(directory, "agg", run_number=1)
+    store.append_recorded("x", "d/x", "poll_attribute", [(1.0, 1.0), (2.0, 1.0), (3.0, 2.0)])
+    store.append_recorded("y", "d/y", "poll_attribute", [(5.0, 2.0)])
+    store.close(9.0)
+    frame = tda.open_run(directory).get_dataframe()
+    assert frame["x"].tolist() == [2.0, 3.0]
+    assert tda.open_run(directory).select("y").deselect("y").get_dataframe().empty
+
+
+def test_get_dask_array_reads_lazily(run_dir):
+    run = tda.open_run(run_dir)
+    lazy = run.get_dask_array("image")
+    assert lazy.shape == (4, 2, 3)
+    assert lazy[1].compute().tolist() == (IMAGE + 1).tolist()
+    windowed = run.select_time(103.0, 106.0).get_dask_array("image")
+    assert windowed.compute().tolist() == [(IMAGE + 1).tolist(), (IMAGE + 2).tolist()]
+
+
+def test_get_dask_array_with_unsorted_window(tmp_path):
+    directory = tmp_path / "run_1"
+    directory.mkdir()
+    store = _write(directory, "agg", run_number=1)
+    store.append_recorded("x", "d/x", "push_attribute", [(np.full(3, i), t) for i, t in enumerate([3.0, 1.0, 2.0, 5.0])])
+    store.close(9.0)
+    lazy = tda.open_run(directory).select_time(2.0, 4.0).get_dask_array("x")
+    assert lazy.compute()[:, 0].tolist() == [0, 2]
+
+
+def test_missing_extra_names_it(run_dir, monkeypatch):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def no_xarray(name, *args, **kwargs):
+        if name == "xarray":
+            raise ImportError("no xarray")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_xarray)
+    monkeypatch.delitem(__import__("sys").modules, "xarray", raising=False)
+    with pytest.raises(ImportError, match=r"tangods-data-aggregator\[analysis\]"):
+        tda.open_run(run_dir).get_array("current")
+
+
 def test_info_lists_the_run(run_dir, capsys):
     tda.open_run(run_dir).select_time(101.0).info()
     text = capsys.readouterr().out

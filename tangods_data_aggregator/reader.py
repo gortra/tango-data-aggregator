@@ -13,12 +13,19 @@ sample, taken when recording started, and is kept whatever the window.
 
 Times given to ``select_time`` are Unix seconds, ``datetime`` objects, or
 ``numpy.datetime64`` values and ISO strings. Naive ones are UTC.
+
+There is one method per output format. ``get_numpy`` needs nothing beyond
+this package and gives time as Unix seconds. ``get_array`` (xarray),
+``get_series`` and ``get_dataframe`` (pandas), and ``get_dask_array`` need the
+``analysis`` extra; they give time as naive UTC ``datetime64[ns]``. Unix
+seconds are ``times.astype("int64") / 1e9``.
 """
 
 from __future__ import annotations
 
 import datetime as _dt
 import fnmatch
+import importlib
 import os
 import re
 from dataclasses import dataclass
@@ -37,6 +44,8 @@ _POLL = KINDS["attributes_poll"]
 _PUSH = KINDS["attributes_push"]
 _GROUPS = {"data_run": (_RUN,), "data_recorded": (_POLL, _PUSH)}
 _RUN_DIRECTORY = re.compile(r"run_([1-9][0-9]*)")
+# Dimensions after time. A Tango image is (dim_y, dim_x).
+_AXES = {0: (), 1: ("x",), 2: ("y", "x")}
 
 
 def run_path(root: str | os.PathLike, experiment: str, run: int) -> str:
@@ -292,7 +301,81 @@ class Run:
         quality = _take(item.group["quality"], rows)
         return data, times, quality
 
+    def get_array(self, alias: str, quality: bool = True, lazy: bool = False):
+        """An xarray ``DataArray`` with first dimension ``time``.
+
+        A spectrum adds the dimension ``x``, an image ``y`` and ``x``. Unless
+        ``quality`` is False, the Tango quality is the coordinate ``quality``
+        along ``time``: ``arr[arr.quality == 0]`` keeps the valid samples.
+        ``attrs`` hold ``attribute_id``, ``attribute_type``, ``store``, and for
+        an enum ``enum_labels``. With ``lazy`` the data is a dask array.
+        """
+        xr = _optional("xarray")
+        item = self._get(alias)
+        rows, times = self._rows(item)
+        if lazy:
+            data = self._dask(item, rows)
+        else:
+            data = _for_pandas(_take(item.group["data"], rows))
+        extra = data.ndim - 1
+        dims = ("time",) + _AXES.get(extra, tuple(f"dim_{i}" for i in range(extra)))
+        coords = {"time": _datetimes(times)}
+        if quality:
+            coords["quality"] = ("time", _take(item.group["quality"], rows))
+        attrs = {"attribute_id": item.attribute_id, "attribute_type": item.kind, "store": item.store}
+        if item.enum_labels:
+            attrs["enum_labels"] = item.enum_labels
+        return xr.DataArray(data, dims=dims, coords=coords, name=alias, attrs=attrs)
+
+    def get_series(self, alias: str):
+        """A pandas ``Series`` of a scalar series, indexed by ``time``."""
+        pd = _optional("pandas")
+        item = self._get(alias)
+        if item.group["data"].ndim != 1:
+            raise ValueError(f"{alias} is not a scalar series; use get_array")
+        rows, times = self._rows(item)
+        data = _for_pandas(_take(item.group["data"], rows))
+        return pd.Series(data, index=pd.DatetimeIndex(_datetimes(times), name="time"), name=alias)
+
+    def get_dataframe(self, aliases: str | list[str] | None = None):
+        """Scalar series as the columns of one pandas ``DataFrame``.
+
+        Rows are the union of the sample times, sorted; a series without a
+        sample at a time has NaN there. Without ``aliases``, every scalar
+        polled and pushed series of the selection. Where one series has
+        several samples at the same time, the last one is kept.
+        """
+        pd = _optional("pandas")
+        if aliases is None:
+            aliases = [
+                alias for alias in self.polled_aliases + self.pushed_aliases
+                if self._series[alias].group["data"].ndim == 1
+            ]
+        elif isinstance(aliases, str):
+            aliases = [aliases]
+        columns = []
+        for alias in aliases:
+            series = self.get_series(alias)
+            columns.append(series[~series.index.duplicated(keep="last")])
+        if not columns:
+            return pd.DataFrame(index=pd.DatetimeIndex([], dtype="datetime64[ns]", name="time"))
+        frame = pd.concat(columns, axis=1, join="outer", sort=True).sort_index()
+        frame.index.name = "time"
+        return frame
+
+    def get_dask_array(self, alias: str):
+        """The data of one series as a dask array, read from the Zarr chunks
+        only when computed. Times and quality come from ``get_numpy`` or
+        ``get_array(alias, lazy=True)``."""
+        item = self._get(alias)
+        rows, _ = self._rows(item)
+        return self._dask(item, rows)
+
     # Internals
+
+    def _dask(self, item: _Series, rows):
+        da = _optional("dask.array")
+        return da.from_zarr(item.group["data"])[rows]
 
     def _get(self, alias: str) -> _Series:
         try:
@@ -378,6 +461,28 @@ def _take(array: zarr.Array, rows) -> np.ndarray:
     if isinstance(rows, slice):
         return array[rows]
     return array.get_orthogonal_selection((rows,) + (slice(None),) * (array.ndim - 1))
+
+
+def _optional(module: str, extra: str = "analysis"):
+    try:
+        return importlib.import_module(module)
+    except ImportError as err:
+        raise ImportError(
+            f"{module.split('.')[0]} is not installed. "
+            f"Install it with: pip install 'tangods-data-aggregator[{extra}]'"
+        ) from err
+
+
+def _datetimes(seconds: np.ndarray) -> np.ndarray:
+    return np.round(np.asarray(seconds, dtype=np.float64) * 1e9).astype(np.int64).astype("datetime64[ns]")
+
+
+def _for_pandas(data: np.ndarray) -> np.ndarray:
+    """NumPy's variable-length strings as Python strings, which pandas and
+    xarray handle throughout."""
+    if data.dtype.kind == "T":
+        return data.astype(object)
+    return data
 
 
 def _to_seconds(value) -> float | None:
