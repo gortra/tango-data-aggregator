@@ -9,6 +9,7 @@ Step 7 of the plan in `2026-12-11-run-reader.md`, the last one.
 
 State of the work: all seven steps are done on branch `cursor/run-reader-e436`. Open points:
 
-- The Docker integration test has not been run since the change (no Docker access in the agent's shell).
+- The Docker integration test has not been run since the change (no Docker access in the agent's shell). CI (unit tests, Python 3.11 and 3.13) passed on the branch.
 - `tango_docker/setup_develop/README.md` has an uncommitted one-line edit in that repository (which extras the image gets).
-- The version is still 3.1. A plain `pip install` no longer brings PyTango, so a new major version (4.0) may be appropriate.
+
+Released as version 4.0 (tag `v4.0`): a plain `pip install` no longer brings PyTango, so it is a new major version.
