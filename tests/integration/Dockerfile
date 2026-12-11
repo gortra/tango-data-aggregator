@@ -6,5 +6,6 @@ FROM python:3.14.11-slim
 WORKDIR /src
 COPY pyproject.toml README.md ./
 COPY tangods_data_aggregator ./tangods_data_aggregator
-# The gui extra is for the config page. The device servers do not import it.
-RUN pip install --no-cache-dir '.[gui]'
+# The server extra brings PyTango. The gui extra is for the config page; the
+# device servers do not import it.
+RUN pip install --no-cache-dir '.[server,gui]'

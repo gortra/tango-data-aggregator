@@ -28,6 +28,10 @@ shortest array, and a reopen trims the others to it.
 
 An enum attribute stores its integer value. Its labels are in the group
 attribute ``enum_labels``, indexed by that value.
+
+The root attribute ``format_version`` is ``FORMAT_VERSION``. Change it with
+any change to this layout that a reader has to know about, and teach the
+reader the new version in the same commit.
 """
 
 from __future__ import annotations
@@ -40,6 +44,8 @@ import zarr
 
 from tangods_data_aggregator.config import KINDS
 from tangods_data_aggregator.runs import directory_nbytes
+
+FORMAT_VERSION = 1
 
 _STRING = np.dtypes.StringDType()
 _CHUNK_BYTES = 16 << 20
@@ -114,6 +120,13 @@ class RunStore:
         root = zarr.open_group(self.path, mode="a", zarr_format=3)
         if "time_start" not in root.attrs:
             root.attrs["time_start"] = time.time()
+            root.attrs["format_version"] = FORMAT_VERSION
+        elif root.attrs.get("format_version") != FORMAT_VERSION:
+            found = root.attrs.get("format_version", "none")
+            raise ValueError(
+                f"{self.path} has format version {found}, this aggregator writes "
+                f"version {FORMAT_VERSION}. Start a new run."
+            )
         root.attrs["name_experiment"] = self.experiment
         root.attrs["poll_period"] = self.poll_period
         root.attrs["run_number"] = self.run_number

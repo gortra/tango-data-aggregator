@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 import zarr
 
-from tangods_data_aggregator.store import RunStore
+from tangods_data_aggregator.store import FORMAT_VERSION, RunStore
 
 
 def _store(tmp_path, name="sys_aggregator_1.zarr"):
@@ -104,6 +104,26 @@ def test_reopen_appends_and_keeps_time_start(tmp_path):
     assert root.attrs["time_start"] == started
     assert root.attrs["time_stop"] == 40.0
     assert root["data_recorded/current/data"][:].tolist() == [1.0, 4.0]
+
+
+def test_store_records_its_format_version(tmp_path):
+    _store(tmp_path).close(1.0)
+    root = zarr.open_group(tmp_path / "sys_aggregator_1.zarr", mode="r")
+    assert root.attrs["format_version"] == FORMAT_VERSION
+    _store(tmp_path).close(2.0)
+    assert zarr.open_group(tmp_path / "sys_aggregator_1.zarr", mode="r").attrs["format_version"] == FORMAT_VERSION
+
+
+@pytest.mark.parametrize("found", [None, FORMAT_VERSION + 1])
+def test_reopen_refuses_another_format_version(tmp_path, found):
+    _store(tmp_path).close(1.0)
+    root = zarr.open_group(tmp_path / "sys_aggregator_1.zarr", mode="a")
+    if found is None:
+        del root.attrs["format_version"]
+    else:
+        root.attrs["format_version"] = found
+    with pytest.raises(ValueError, match="format version"):
+        _store(tmp_path)
 
 
 def test_empty_batch_writes_nothing(tmp_path):

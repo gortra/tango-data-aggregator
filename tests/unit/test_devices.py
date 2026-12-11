@@ -13,6 +13,7 @@ from tango.test_context import DeviceTestContext, MultiDeviceTestContext
 
 from tangods_data_aggregator.DataAggregator import DataAggregator
 from tangods_data_aggregator.RunConfigurator import RunConfigurator
+from tangods_data_aggregator.reader import open_run
 
 
 class Mode(enum.IntEnum):
@@ -181,3 +182,11 @@ def test_aggregator_records_poll_push_and_run(tmp_path):
     assert root["data_run/mode/data"].dtype == "int16"
     counter = root["data_recorded/counter/data"][:].tolist()
     assert counter[-3:] == [1, 2, 3]
+
+    run = open_run(tmp_path / "demo" / "run_1")
+    assert run.stores == ["test_aggregator_1"]
+    assert run.polled_aliases == ["level", "small"]
+    assert run.pushed_aliases == ["counter"]
+    assert run.run_values() == {"mode": 1}
+    assert run.get_numpy("counter")[0].tolist() == counter
+    assert run.attribute_id("level") == f"{source_name}/level"
