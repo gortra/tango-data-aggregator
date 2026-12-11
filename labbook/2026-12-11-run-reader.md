@@ -1,6 +1,8 @@
 # 2026-12-11 — A reader for recorded runs
 
-Notes on the decisions taken before writing a reader for the Zarr stores, so they are not forgotten. Nothing is implemented yet.
+Notes on the decisions taken before writing a reader for the Zarr stores, so they are not forgotten.
+
+Status: implemented. Each step has its own entry, `2026-12-11-run-reader-<step>-*.md`; the last one lists the open points.
 
 ## Decisions
 

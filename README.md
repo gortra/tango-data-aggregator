@@ -28,7 +28,7 @@ Tango offers two ways to get a value, and the aggregator supports both:
 - **polling**: the aggregator reads the attribute at a fixed interval;
 - **push events**: the device sends a new value whenever it changes.
 
-There is also an optional **config page**, a small web page for building the configuration file by clicking through the devices in the control system.
+There is also an optional **config page**, a small web page for building the configuration file by clicking through the devices in the control system, and a **reader** that opens a recorded run in Python (see [Reading a recording](#reading-a-recording)).
 
 ## Installation
 
@@ -167,33 +167,65 @@ Some details:
 
 The series are stored separately on purpose: after the run you combine them by sorting on their time stamps. Keep in mind that each time stamp comes from the clock of the computer running the device that produced the value. If those computers keep their clocks in sync over the network (NTP), time stamps from different machines agree to within a few milliseconds. Don't expect a finer comparison between devices on different machines than that.
 
-### Reading a recording
+## Reading a recording
 
-A store can be opened with the `zarr` package, which is installed together with this one. A dedicated tool for reading and combining recordings will follow in a later version. Until then, a short example:
+The package includes a reader. It opens all the stores of a run as one collection, so you don't need to know which aggregator recorded which series: every series is found by its alias. The plain install (`pip install .`) is enough to read into NumPy. For xarray, pandas, and dask, install the `analysis` extra; for HDF5 export, the `hdf5` extra.
 
 ```python
-import numpy as np
-import zarr
+from tangods_data_aggregator import list_runs, open_run, run_path
 
-store = zarr.open_group("<root_directory>/<experiment>/run_1/sys_aggregator_1.zarr", mode="r")
-print(dict(store.attrs))                      # run information
-print(list(store["data_recorded"].keys()))    # recorded aliases
-
-# One series: values, time stamps and quality
-series = store["data_recorded/temperature"]
-values = series["data"][:]
-times = series["timestamp"][:]
-quality = series["quality"][:]
-
-# Two series combined into one time-ordered sequence
-t_a = store["data_recorded/temperature/timestamp"][:]
-t_b = store["data_recorded/pressure/timestamp"][:]
-times = np.concatenate([t_a, t_b])
-names = np.array(["temperature"] * len(t_a) + ["pressure"] * len(t_b))
-order = np.argsort(times)
-for t, name in zip(times[order], names[order]):
-    print(f"{t:.3f}  {name}")
+list_runs("/data", "demo")                   # [1, 2, 3]
+run = open_run(run_path("/data", "demo", 3))  # /data/demo/run_3, every store in it
+run.info()                                   # time window, settings, and every alias with its shape and sample count
 ```
+
+### Finding series
+
+- `run.aliases` lists all series. `run.run_aliases`, `run.polled_aliases`, and `run.pushed_aliases` list them by kind, and `run.attribute_id("temperature")` gives the Tango attribute behind an alias.
+- `run.run_values()` gives the run attributes as a dictionary, alias to value.
+- `run.select("temp*")` keeps the series whose alias or attribute id matches a pattern (`*` matches anything); `run.deselect(...)` drops them. A list of patterns works too, for example `run.select(["temperature", "sys/tg_test/1/*"])`.
+- `run.select_time(start, stop)` keeps the samples from `start` up to, but not including, `stop`. Times can be Unix seconds, Python `datetime`s, or text such as `"2026-12-11T10:15:00"`; times without a time zone are UTC. Run attributes are always kept.
+- Selecting gives a new collection and leaves `run` as it was, so selections can be chained: `run.select("cam*").select_time(t0, t0 + 60)`.
+- `open_run(path, include="sys/aggregator/2")` opens the stores of only some aggregators.
+
+### Getting the data
+
+There is one method per output format:
+
+| Method | Gives | Needs |
+|---|---|---|
+| `run.get_numpy("temperature")` | `(data, timestamp, quality)` as NumPy arrays, time in Unix seconds | – |
+| `run.get_array("camera")` | an xarray `DataArray` with dimension `time` (and `x` for a spectrum, `y` and `x` for an image) | `analysis` |
+| `run.get_series("temperature")` | a pandas `Series` of one scalar series, indexed by time | `analysis` |
+| `run.get_dataframe(["temperature", "pressure"])` | a pandas `DataFrame`, one column per scalar series | `analysis` |
+| `run.get_dask_array("camera")` | a dask array that reads the files only when computed | `analysis` |
+
+```python
+temperature = run.get_array("temperature")
+valid = temperature[temperature.quality == 0]   # quality travels with each sample
+
+frame = run.get_dataframe(["temperature", "pressure"])
+frame.interpolate(method="time")                # one row per time stamp, NaN where a series had no sample
+
+images = run.get_array("camera", lazy=True)     # large image series, read on demand
+mean_image = images.mean("time").compute()
+```
+
+Some details:
+
+- In xarray and pandas, time is a `datetime64` in UTC. `get_numpy` gives Unix seconds.
+- In `get_array`, the Tango quality is the `quality` coordinate (0 valid, 2 alarm, 3 changing, 4 warning); `get_array(alias, quality=False)` leaves it out. Invalid readings are already missing.
+- Enums stay numbers. Their labels are in `get_array(alias).attrs["enum_labels"]`, together with the `attribute_id`.
+- `get_dataframe()` without aliases takes every polled and pushed scalar series. If one series has two samples with the same time stamp, the frame keeps the last.
+- Samples are returned in the order they were recorded.
+
+### Exporting to HDF5
+
+`run.write_hdf5("run_3.h5")` writes the selected series and time window to one HDF5 file with the same groups as the Zarr stores (`data_run/<alias>/` and `data_recorded/<alias>/`, each with `data`, `timestamp`, and `quality`). The run information is kept as attributes. It needs the `hdf5` extra.
+
+### Format version
+
+Each store carries a `format_version`. The reader refuses a store whose version it does not know and asks you to update the package. Recordings of the earlier HDF5-based aggregator are not supported.
 
 ## Reference
 
@@ -260,7 +292,7 @@ This section is for readers interested in the internals.
 - With the default settings, each series uses at most about 16 MB of memory. As an example, a 1000-point spectrum of doubles recorded at 0.5 MB/s produces about 120 files per hour.
 - Polled attributes are read directly from the device, not from Tango's polling cache.
 - The polling loop aims at a fixed period. If one round takes too long, the next one starts as soon as possible, without trying to catch up with a burst of extra readings.
-- Stopping closes the store but does not convert it. Other file formats can be produced afterwards from the Zarr store.
+- Stopping closes the store but does not convert it. An HDF5 file can be produced afterwards with the reader's `write_hdf5`.
 
 ## Tests
 
