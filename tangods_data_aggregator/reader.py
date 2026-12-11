@@ -1,0 +1,402 @@
+"""Read the Zarr stores of a recorded run.
+
+A run is the directory ``<root>/<experiment>/run_<N>`` with one store per
+aggregator. :func:`open_run` opens all of them as one :class:`Run`. A series
+is addressed by its alias, which is unique in a run; its ``attribute_id``
+(``device/attribute``) can be used for selection as well.
+
+``select``, ``deselect``, and ``select_time`` return a new :class:`Run` and
+leave the original alone. Data is only read by the ``get_*`` methods.
+
+Time windows apply to the polled and pushed series. A run attribute has one
+sample, taken when recording started, and is kept whatever the window.
+
+Times given to ``select_time`` are Unix seconds, ``datetime`` objects, or
+``numpy.datetime64`` values and ISO strings. Naive ones are UTC.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import fnmatch
+import os
+import re
+from dataclasses import dataclass
+
+import numpy as np
+import zarr
+
+from tangods_data_aggregator.config import KINDS, check_experiment_name
+
+__all__ = ("Run", "list_runs", "open_run", "run_path")
+
+FORMAT_VERSIONS = (1,)
+
+_RUN = KINDS["attributes_run"]
+_POLL = KINDS["attributes_poll"]
+_PUSH = KINDS["attributes_push"]
+_GROUPS = {"data_run": (_RUN,), "data_recorded": (_POLL, _PUSH)}
+_RUN_DIRECTORY = re.compile(r"run_([1-9][0-9]*)")
+
+
+def run_path(root: str | os.PathLike, experiment: str, run: int) -> str:
+    """The directory of one run: ``<root>/<experiment>/run_<run>``."""
+    check_experiment_name(experiment)
+    if isinstance(run, bool) or not isinstance(run, (int, np.integer)) or run < 1:
+        raise ValueError(f"run number must be an integer >= 1, got {run!r}")
+    return os.path.join(os.fspath(root), experiment, f"run_{int(run)}")
+
+
+def list_runs(root: str | os.PathLike, experiment: str) -> list[int]:
+    """The run numbers present for one experiment, in ascending order."""
+    check_experiment_name(experiment)
+    directory = os.path.join(os.fspath(root), experiment)
+    if not os.path.isdir(directory):
+        raise FileNotFoundError(f"experiment directory does not exist: {directory}")
+    numbers = []
+    for name in os.listdir(directory):
+        match = _RUN_DIRECTORY.fullmatch(name)
+        if match and os.path.isdir(os.path.join(directory, name)):
+            numbers.append(int(match.group(1)))
+    return sorted(numbers)
+
+
+def open_run(path: str | os.PathLike, include: str = "*") -> Run:
+    """Open every ``*.zarr`` store in a run directory as one :class:`Run`.
+
+    ``include`` is a glob on the store name, with or without ``.zarr``. An
+    aggregator's device name works too: ``sys/aggregator/1`` is the store
+    ``sys_aggregator_1.zarr``.
+    """
+    path = os.fspath(path)
+    if not os.path.isdir(path):
+        raise FileNotFoundError(f"run directory does not exist: {path}")
+    pattern = include.replace("/", "_")
+    names = sorted(
+        name for name in os.listdir(path)
+        if name.endswith(".zarr")
+        and os.path.isdir(os.path.join(path, name))
+        and (fnmatch.fnmatchcase(name, pattern) or fnmatch.fnmatchcase(name[:-5], pattern))
+    )
+    if not names:
+        raise FileNotFoundError(f"no store matching {include!r} in {path}")
+    stores = []
+    series: dict[str, _Series] = {}
+    for name in names:
+        store_path = os.path.join(path, name)
+        root = zarr.open_group(store_path, mode="r")
+        _check_format(store_path, root.attrs.get("format_version"))
+        store = _Store(name[:-5], dict(root.attrs))
+        stores.append(store)
+        for item in _read_series(root, store.name):
+            if item.alias in series:
+                raise ValueError(
+                    f"alias {item.alias!r} is in both {series[item.alias].store} and {item.store}"
+                )
+            series[item.alias] = item
+    _check_same_run(stores)
+    return Run(path, tuple(stores), series, None)
+
+
+@dataclass(frozen=True)
+class _Store:
+    name: str
+    attrs: dict
+
+
+@dataclass(frozen=True)
+class _Series:
+    alias: str
+    attribute_id: str
+    kind: str
+    store: str
+    group: zarr.Group
+
+    def length(self) -> int:
+        group = self.group
+        return min(group["data"].shape[0], group["quality"].shape[0], group["timestamp"].shape[0])
+
+    @property
+    def enum_labels(self) -> list[str] | None:
+        labels = self.group.attrs.get("enum_labels")
+        return list(labels) if labels else None
+
+
+class Run:
+    """The series of one run, possibly narrowed by selection."""
+
+    def __init__(self, path, stores, series, window):
+        self._path = path
+        self._stores = stores
+        self._series = series
+        self._window = window
+
+    def __repr__(self) -> str:
+        return (
+            f"<Run {self.run_number} of {self.experiment!r}: "
+            f"{len(self._series)} series from {len(self._stores)} store(s)>"
+        )
+
+    # Run metadata
+
+    @property
+    def path(self) -> str:
+        return self._path
+
+    @property
+    def stores(self) -> list[str]:
+        """Store names, one per aggregator, without ``.zarr``."""
+        return [store.name for store in self._stores]
+
+    @property
+    def experiment(self) -> str:
+        return self._stores[0].attrs.get("name_experiment")
+
+    @property
+    def run_number(self) -> int:
+        return self._stores[0].attrs.get("run_number")
+
+    @property
+    def poll_period(self) -> float:
+        return self._stores[0].attrs.get("poll_period")
+
+    @property
+    def time_start(self) -> float:
+        """Earliest start of recording over the stores, in Unix seconds."""
+        return min(float(store.attrs["time_start"]) for store in self._stores)
+
+    @property
+    def time_stop(self) -> float | None:
+        """Latest stop over the stores, or None while a store is still recording."""
+        stops = [store.attrs.get("time_stop") for store in self._stores]
+        if any(stop is None for stop in stops):
+            return None
+        return max(float(stop) for stop in stops)
+
+    @property
+    def window(self) -> tuple[float | None, float | None] | None:
+        """The ``select_time`` window as Unix seconds, or None."""
+        return self._window
+
+    # Catalogue
+
+    @property
+    def aliases(self) -> list[str]:
+        return self.run_aliases + self.polled_aliases + self.pushed_aliases
+
+    @property
+    def run_aliases(self) -> list[str]:
+        return self._of_kind(_RUN)
+
+    @property
+    def polled_aliases(self) -> list[str]:
+        return self._of_kind(_POLL)
+
+    @property
+    def pushed_aliases(self) -> list[str]:
+        return self._of_kind(_PUSH)
+
+    def attribute_id(self, alias: str) -> str:
+        return self._get(alias).attribute_id
+
+    def info(self) -> None:
+        """Print the run window, the run's settings, and the aliases by kind."""
+        stop = self.time_stop
+        lines = [
+            f"Run {self.run_number} of experiment {self.experiment}",
+            f"  path:        {self._path}",
+            f"  stores:      {', '.join(self.stores)}",
+            f"  start:       {_format_time(self.time_start)}",
+            f"  stop:        {_format_time(stop) if stop is not None else 'still recording'}",
+        ]
+        if stop is not None:
+            lines.append(f"  duration:    {stop - self.time_start:.1f} s")
+        lines.append(f"  poll period: {self.poll_period} s")
+        if self._window is not None:
+            start, end = self._window
+            lines.append(
+                f"  selected:    {_format_time(start) if start is not None else 'start'}"
+                f" to {_format_time(end) if end is not None else 'end'}"
+            )
+        for title, aliases in (
+            ("run attributes", self.run_aliases),
+            ("polled attributes", self.polled_aliases),
+            ("pushed attributes", self.pushed_aliases),
+        ):
+            lines.append(f"  {title} ({len(aliases)}):")
+            width = max((len(alias) for alias in aliases), default=0)
+            id_width = max((len(self._series[alias].attribute_id) for alias in aliases), default=0)
+            for alias in aliases:
+                item = self._series[alias]
+                data = item.group["data"]
+                shape = "x".join(str(n) for n in data.shape[1:]) or "scalar"
+                dtype = "string" if data.dtype.kind in "TUS" else str(data.dtype)
+                lines.append(
+                    f"    {alias:<{width}}  {item.attribute_id:<{id_width}}  "
+                    f"{shape} {dtype}, {item.length()} samples"
+                )
+        print("\n".join(lines))
+
+    # Selection
+
+    def select(self, pattern: str | list[str] | tuple[str, ...]) -> Run:
+        """Keep the series whose alias or attribute id matches a glob."""
+        patterns = _patterns(pattern)
+        kept = {alias: item for alias, item in self._series.items() if _matches(item, patterns)}
+        if not kept:
+            raise ValueError(f"no series matches {pattern!r}")
+        return Run(self._path, self._stores, kept, self._window)
+
+    def deselect(self, pattern: str | list[str] | tuple[str, ...]) -> Run:
+        """Drop the series whose alias or attribute id matches a glob."""
+        patterns = _patterns(pattern)
+        kept = {alias: item for alias, item in self._series.items() if not _matches(item, patterns)}
+        return Run(self._path, self._stores, kept, self._window)
+
+    def select_time(self, start=None, stop=None) -> Run:
+        """Keep samples with ``start <= time < stop``. Either end may be None.
+
+        A second call narrows the window further.
+        """
+        start, stop = _to_seconds(start), _to_seconds(stop)
+        if self._window is not None:
+            old_start, old_stop = self._window
+            if old_start is not None:
+                start = old_start if start is None else max(start, old_start)
+            if old_stop is not None:
+                stop = old_stop if stop is None else min(stop, old_stop)
+        return Run(self._path, self._stores, self._series, (start, stop))
+
+    # Data
+
+    def run_values(self) -> dict:
+        """The run attributes, alias to value.
+
+        A scalar is a Python number or string, a spectrum or image a NumPy array.
+        """
+        values = {}
+        for alias in self.run_aliases:
+            data, _, _ = self.get_numpy(alias)
+            value = data[0] if len(data) else None
+            values[alias] = value.item() if isinstance(value, np.generic) else value
+        return values
+
+    def get_numpy(self, alias: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """``(data, timestamp, quality)``: values, Unix seconds, Tango quality.
+
+        The first axis of each is the sample. Samples are in stored order.
+        """
+        item = self._get(alias)
+        rows, times = self._rows(item)
+        data = _take(item.group["data"], rows)
+        quality = _take(item.group["quality"], rows)
+        return data, times, quality
+
+    # Internals
+
+    def _get(self, alias: str) -> _Series:
+        try:
+            return self._series[alias]
+        except KeyError:
+            raise KeyError(f"no series {alias!r} in this selection") from None
+
+    def _of_kind(self, kind: str) -> list[str]:
+        return sorted(alias for alias, item in self._series.items() if item.kind == kind)
+
+    def _rows(self, item: _Series):
+        """Rows inside the window, as a slice or an index array, and their times."""
+        count = item.length()
+        times = item.group["timestamp"][:count]
+        if self._window is None or item.kind == _RUN:
+            return slice(0, count), times
+        start, stop = self._window
+        mask = np.ones(count, dtype=bool)
+        if start is not None:
+            mask &= times >= start
+        if stop is not None:
+            mask &= times < stop
+        index = np.flatnonzero(mask)
+        if index.size == 0:
+            return slice(0, 0), times[:0]
+        if index[-1] - index[0] + 1 == index.size:
+            rows = slice(int(index[0]), int(index[-1]) + 1)
+            return rows, times[rows]
+        return index, times[index]
+
+
+def _check_format(path: str, version) -> None:
+    if version is None:
+        raise ValueError(
+            f"{path} has no format_version. It was written by an aggregator older "
+            "than this reader, which is not supported."
+        )
+    if version not in FORMAT_VERSIONS:
+        raise ValueError(
+            f"{path} has format version {version}, which this reader does not know "
+            f"(it reads {', '.join(map(str, FORMAT_VERSIONS))}). "
+            "Update tangods-data-aggregator."
+        )
+
+
+def _check_same_run(stores) -> None:
+    for key in ("name_experiment", "run_number"):
+        values = {store.attrs.get(key) for store in stores}
+        if len(values) > 1:
+            raise ValueError(f"the stores disagree on {key}: {sorted(map(str, values))}")
+
+
+def _read_series(root: zarr.Group, store: str):
+    for group_name, kinds in _GROUPS.items():
+        if group_name not in root:
+            continue
+        for alias, group in sorted(root[group_name].groups()):
+            if "data" not in group or "timestamp" not in group or "quality" not in group:
+                continue
+            kind = group.attrs.get("attribute_type")
+            if kind not in kinds:
+                kind = kinds[0]
+            yield _Series(alias, group.attrs.get("attribute_id", ""), kind, store, group)
+
+
+def _patterns(pattern) -> tuple[str, ...]:
+    if isinstance(pattern, str):
+        return (pattern,)
+    patterns = tuple(pattern)
+    if not patterns or not all(isinstance(item, str) for item in patterns):
+        raise TypeError("a pattern is a glob string or a list of them")
+    return patterns
+
+
+def _matches(item: _Series, patterns) -> bool:
+    return any(
+        fnmatch.fnmatchcase(item.alias, pattern) or fnmatch.fnmatchcase(item.attribute_id, pattern)
+        for pattern in patterns
+    )
+
+
+def _take(array: zarr.Array, rows) -> np.ndarray:
+    if isinstance(rows, slice):
+        return array[rows]
+    return array.get_orthogonal_selection((rows,) + (slice(None),) * (array.ndim - 1))
+
+
+def _to_seconds(value) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise TypeError("a time is Unix seconds, a datetime, or a datetime64")
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return float(value)
+    if isinstance(value, _dt.datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=_dt.timezone.utc)
+        return value.timestamp()
+    if isinstance(value, (str, np.datetime64)):
+        nanoseconds = np.datetime64(value, "ns").astype(np.int64)
+        return int(nanoseconds) / 1e9
+    raise TypeError(f"cannot read {value!r} as a time")
+
+
+def _format_time(seconds: float) -> str:
+    moment = _dt.datetime.fromtimestamp(seconds, _dt.timezone.utc)
+    return moment.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] + " UTC"
