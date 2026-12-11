@@ -161,6 +161,7 @@ Some details:
 - If a reading fails or is invalid, there is simply no sample for it. A push attribute that does not change produces no samples, which is not an error.
 - If a sample's shape differs from the first one (for example an image of a different size), it is skipped and the aggregator's status names it.
 - The store also records information about the run: `time_start`, `time_stop`, `name_experiment`, `run_number`, `poll_period`, `size_buffer_stream`, and `chunk_bytes`. Each group records its `attribute_id` and `attribute_type`.
+- `format_version` names the version of this layout. A store is only continued by an aggregator that writes the same version.
 
 ### About time stamps
 
