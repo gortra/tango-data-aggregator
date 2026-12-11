@@ -371,6 +371,45 @@ class Run:
         rows, _ = self._rows(item)
         return self._dask(item, rows)
 
+    # Conversion
+
+    def write_hdf5(self, path: str | os.PathLike, overwrite: bool = False, compression: str | None = "gzip") -> None:
+        """Write the selection to one HDF5 file, with the stores' layout.
+
+        Groups ``data_run/<alias>`` and ``data_recorded/<alias>`` hold
+        ``data``, ``timestamp`` (Unix seconds), and ``quality``, with the
+        group attributes of the store plus ``store``. The root attributes are
+        the run's, plus ``stores`` and, for a time selection,
+        ``window_start`` and ``window_stop``. Needs the ``hdf5`` extra.
+        """
+        h5py = _optional("h5py", "hdf5")
+        path = os.fspath(path)
+        with h5py.File(path, "w" if overwrite else "w-") as handle:
+            handle.attrs["format_version"] = FORMAT_VERSIONS[-1]
+            for key in ("name_experiment", "run_number", "poll_period"):
+                value = self._stores[0].attrs.get(key)
+                if value is not None:
+                    handle.attrs[key] = value
+            handle.attrs["time_start"] = self.time_start
+            if self.time_stop is not None:
+                handle.attrs["time_stop"] = self.time_stop
+            handle.attrs["stores"] = self.stores
+            if self._window is not None:
+                start, stop = self._window
+                if start is not None:
+                    handle.attrs["window_start"] = start
+                if stop is not None:
+                    handle.attrs["window_stop"] = stop
+            for alias in self.aliases:
+                item = self._series[alias]
+                parent = "data_run" if item.kind == _RUN else "data_recorded"
+                group = handle.require_group(parent).create_group(alias)
+                for key, value in item.group.attrs.items():
+                    group.attrs[key] = value
+                group.attrs["store"] = item.store
+                rows, times = self._rows(item)
+                _copy_hdf5(h5py, group, item.group, rows, times, compression)
+
     # Internals
 
     def _dask(self, item: _Series, rows):
@@ -461,6 +500,27 @@ def _take(array: zarr.Array, rows) -> np.ndarray:
     if isinstance(rows, slice):
         return array[rows]
     return array.get_orthogonal_selection((rows,) + (slice(None),) * (array.ndim - 1))
+
+
+def _copy_hdf5(h5py, target, source: zarr.Group, rows, times: np.ndarray, compression) -> None:
+    """Copy one series a Zarr chunk's worth of rows at a time."""
+    data = source["data"]
+    count = len(times)
+    string = data.dtype.kind == "T"
+    dtype = h5py.string_dtype() if string else data.dtype
+    options = {"compression": compression} if compression and count else {}
+    if count:
+        options["chunks"] = (min(count, data.chunks[0]), *data.shape[1:])
+    out = target.create_dataset("data", shape=(count, *data.shape[1:]), dtype=dtype, **options)
+    step = data.chunks[0]
+    for start in range(0, count, step):
+        if isinstance(rows, slice):
+            block = data[rows.start + start:rows.start + min(start + step, count)]
+        else:
+            block = _take(data, rows[start:start + step])
+        out[start:start + len(block)] = block.astype(object) if string else block
+    target.create_dataset("timestamp", data=times.astype(np.float64))
+    target.create_dataset("quality", data=_take(source["quality"], rows).astype(np.uint8))
 
 
 def _optional(module: str, extra: str = "analysis"):

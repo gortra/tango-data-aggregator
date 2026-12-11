@@ -353,6 +353,76 @@ def test_missing_extra_names_it(run_dir, monkeypatch):
         tda.open_run(run_dir).get_array("current")
 
 
+def test_write_hdf5_keeps_the_layout(run_dir, tmp_path):
+    h5py = pytest.importorskip("h5py")
+    target = tmp_path / "run_4.h5"
+    tda.open_run(run_dir).write_hdf5(target)
+    with h5py.File(target, "r") as handle:
+        assert handle.attrs["name_experiment"] == "demo"
+        assert handle.attrs["run_number"] == 4
+        assert handle.attrs["time_stop"] == 111.0
+        assert list(handle.attrs["stores"]) == ["sys_aggregator_1", "sys_aggregator_2"]
+        assert "window_start" not in handle.attrs
+        assert sorted(handle["data_run"]) == ["label", "offsets", "start_mode"]
+        assert sorted(handle["data_recorded"]) == ["current", "image", "message", "mode", "pressure", "spectrum"]
+        current = handle["data_recorded/current"]
+        assert current["data"][:].tolist() == [float(i) for i in range(7)]
+        assert current["timestamp"][:].tolist() == CURRENT_TIMES
+        assert current["quality"][:].tolist() == [0, 0, 4, 0, 0, 0, 0]
+        assert current.attrs["attribute_id"] == "lab/ps/1/current"
+        assert current.attrs["attribute_type"] == "poll_attribute"
+        assert current.attrs["store"] == "sys_aggregator_1"
+        assert handle["data_recorded/image/data"].shape == (4, 2, 3)
+        assert handle["data_recorded/image/data"].dtype == np.uint16
+        assert handle["data_recorded/image/data"][3].tolist() == (IMAGE + 3).tolist()
+        assert handle["data_recorded/pressure/data"].dtype == np.float32
+        assert [s.decode() for s in handle["data_recorded/message/data"][:]] == ["start", "running"]
+        assert list(handle["data_recorded/mode"].attrs["enum_labels"]) == ["off", "on"]
+        assert handle["data_run/label/data"][0].decode() == "pump-7"
+
+
+def test_write_hdf5_selection_and_window(run_dir, tmp_path):
+    h5py = pytest.importorskip("h5py")
+    target = tmp_path / "part.h5"
+    tda.open_run(run_dir).select(["current", "spectrum", "label"]).select_time(102.0, 106.0).write_hdf5(target)
+    with h5py.File(target, "r") as handle:
+        assert handle.attrs["window_start"] == 102.0
+        assert handle.attrs["window_stop"] == 106.0
+        assert sorted(handle["data_recorded"]) == ["current", "spectrum"]
+        assert handle["data_recorded/current/timestamp"][:].tolist() == [102.0, 103.0, 104.0]
+        assert handle["data_recorded/spectrum/data"][:, 0].tolist() == [2]
+        assert handle["data_run/label/timestamp"][:].tolist() == [99.0]
+        assert handle["data_recorded/current/data"].chunks is not None
+
+
+def test_write_hdf5_spans_chunks_and_unsorted_rows(tmp_path):
+    h5py = pytest.importorskip("h5py")
+    directory = tmp_path / "run_1"
+    directory.mkdir()
+    store = _write(directory, "agg", run_number=1)
+    times = [float(t) for t in range(50)]
+    times[10], times[11] = 30.5, 0.5
+    store.append_recorded("x", "d/x", "poll_attribute", [(float(i), t) for i, t in enumerate(times)])
+    store.close(99.0)
+    run = tda.open_run(directory)
+    assert run._series["x"].group["data"].chunks[0] < 30
+    target = tmp_path / "x.h5"
+    run.select_time(5.0, 40.0).write_hdf5(target)
+    expected = [i for i, t in enumerate(times) if 5.0 <= t < 40.0]
+    with h5py.File(target, "r") as handle:
+        assert handle["data_recorded/x/data"][:].tolist() == [float(i) for i in expected]
+
+
+def test_write_hdf5_does_not_overwrite_by_default(run_dir, tmp_path):
+    pytest.importorskip("h5py")
+    target = tmp_path / "run_4.h5"
+    run = tda.open_run(run_dir).select("current")
+    run.write_hdf5(target)
+    with pytest.raises(OSError):
+        run.write_hdf5(target)
+    run.write_hdf5(target, overwrite=True, compression=None)
+
+
 def test_info_lists_the_run(run_dir, capsys):
     tda.open_run(run_dir).select_time(101.0).info()
     text = capsys.readouterr().out
