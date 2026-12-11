@@ -1,4 +1,4 @@
-"""Record one short run and check the Zarr store.
+"""Record one short run and check it with the reader.
 
 Runs inside the integration network. The data volume is mounted at /data,
 which is the aggregator's root and is not mounted on the configurator.
@@ -8,8 +8,10 @@ import os
 import sys
 import time
 
+import numpy as np
 import tango
-import zarr
+
+from tangods_data_aggregator import list_runs, open_run, run_path
 
 CONFIGURATOR = "sys/configurator/1"
 AGGREGATOR = "sys/aggregator/1"
@@ -67,7 +69,8 @@ def main():
     expected = os.path.join(ROOT, EXPERIMENT, f"run_{first}")
     require(recorded == expected, f"file_path is {recorded}, expected {expected}")
     require(configurator.run_size > 0, f"run_size is {configurator.run_size}")
-    check_store(store_path, first)
+    require(os.path.isdir(store_path), f"missing store {store_path}")
+    check_run(first)
 
     configurator.InitializeNewRun()
     second = int(configurator.run_number)
@@ -83,32 +86,29 @@ def main():
     print(f"run {first} stored in {store_path}; run {second} directory is ready")
 
 
-def check_store(path, run_number):
-    require(os.path.isdir(path), f"missing store {path}")
-    root = zarr.open_group(path, mode="r")
-    require(root.attrs["name_experiment"] == EXPERIMENT, root.attrs.get("name_experiment"))
-    require(int(root.attrs["run_number"]) == run_number, root.attrs.get("run_number"))
-    require("time_start" in root.attrs and "time_stop" in root.attrs, "time_start or time_stop missing")
-    require(float(root.attrs["time_stop"]) >= float(root.attrs["time_start"]), "time_stop is earlier than time_start")
+def check_run(run_number):
+    require(run_number in list_runs(ROOT, EXPERIMENT), f"run {run_number} not in {list_runs(ROOT, EXPERIMENT)}")
+    run = open_run(run_path(ROOT, EXPERIMENT, run_number))
+    run.info()
+    require(run.experiment == EXPERIMENT, run.experiment)
+    require(int(run.run_number) == run_number, run.run_number)
+    require(run.time_stop is not None, "time_stop missing")
+    require(run.time_stop >= run.time_start, "time_stop is earlier than time_start")
 
-    run_group = root["data_run/string_scalar"]
-    require(run_group.attrs["attribute_type"] == "run_attribute", run_group.attrs.get("attribute_type"))
-    require(run_group["data"].shape[0] == 1, f"run samples {run_group['data'].shape}")
+    require(run.run_aliases == ["string_scalar"], run.run_aliases)
+    require(run.polled_aliases == ["double_scalar"], run.polled_aliases)
+    require(run.pushed_aliases == ["short_scalar_ro"], run.pushed_aliases)
+    require(run.attribute_id("double_scalar") == "sys/tg_test/1/double_scalar", run.attribute_id("double_scalar"))
+    require(isinstance(run.run_values()["string_scalar"], str), run.run_values())
 
-    polled = root["data_recorded/double_scalar"]
-    require(polled.attrs["attribute_type"] == "poll_attribute", polled.attrs.get("attribute_type"))
-    require(polled["data"].shape[0] >= 2, f"poll samples {polled['data'].shape[0]}")
-    require(
-        polled["quality"].shape == polled["timestamp"].shape == polled["data"].shape[:1],
-        f"poll arrays {polled['data'].shape} {polled['quality'].shape} {polled['timestamp'].shape}",
-    )
+    data, times, quality = run.get_numpy("double_scalar")
+    require(len(data) >= 2, f"poll samples {len(data)}")
+    require(len(times) == len(quality) == len(data), f"poll arrays {len(data)} {len(times)} {len(quality)}")
+    require(bool(np.all(np.diff(times) > 0)), "poll timestamps do not increase")
 
-    pushed = root["data_recorded/short_scalar_ro"]
-    require(pushed.attrs["attribute_type"] == "push_attribute", pushed.attrs.get("attribute_type"))
-    require(pushed["data"].shape[0] >= 1, f"push samples {pushed['data'].shape[0]}")
-    print(
-        f"samples run={run_group['data'].shape[0]} poll={polled['data'].shape[0]} push={pushed['data'].shape[0]}"
-    )
+    pushed, _, _ = run.get_numpy("short_scalar_ro")
+    require(len(pushed) >= 1, f"push samples {len(pushed)}")
+    print(f"samples run=1 poll={len(data)} push={len(pushed)}")
 
 
 if __name__ == "__main__":

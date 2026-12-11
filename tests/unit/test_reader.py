@@ -220,6 +220,22 @@ def test_select_time_with_unsorted_samples(tmp_path):
     assert times.tolist() == [3.0, 2.0]
 
 
+def test_read_while_recording(tmp_path):
+    directory = tmp_path / "run_1"
+    directory.mkdir()
+    store = _write(directory, "agg", run_number=1)
+    store.append_recorded("x", "d/x", "poll_attribute", [(float(i), float(i)) for i in range(11)])
+    store.write_full()
+    assert tda.open_run(directory).get_numpy("x")[0].tolist() == [float(i) for i in range(8)]
+    store.flush()
+    run = tda.open_run(directory)
+    assert run.time_stop is None
+    assert run.get_numpy("x")[0].tolist() == [float(i) for i in range(11)]
+    store.append_recorded("x", "d/x", "poll_attribute", [(11.0, 11.0)])
+    store.close(20.0)
+    assert run.get_numpy("x")[0].tolist() == [float(i) for i in range(12)]
+
+
 def test_reader_stops_at_the_shortest_array(run_dir):
     root = zarr.open_group(run_dir / "sys_aggregator_1.zarr", mode="a")
     root["data_recorded/current/data"].append(np.asarray([99.0]))
