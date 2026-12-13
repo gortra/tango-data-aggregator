@@ -1,0 +1,30 @@
+# Development
+
+## Unit tests
+
+```bash
+pip install '.[tests,server,gui,analysis,hdf5]'
+pytest
+```
+
+The unit tests in `tests/unit` start the devices without a Tango database and record from a small test device. They also run on GitHub Actions on every push. On networks with slow reverse DNS lookups (for example Docker networks behind a home router), each test server can take about 20 seconds to start instead of under one.
+
+## Integration test (Docker)
+
+The integration test starts a complete small Tango system in Docker: a database, a TangoTest device, a configurator, and an aggregator. It records a few seconds of data, checks the result, and then starts a second run.
+
+```bash
+cd tests/integration
+./run.sh
+```
+
+More details, including how to keep the system running and look at it in Jive, are in `tests/integration/README.md`.
+
+## Documentation
+
+```bash
+pip install -e '.[docs]'
+mkdocs serve
+```
+
+The documentation sources live in `docs/`. Read the Docs builds from `.readthedocs.yaml` when the project is connected there.

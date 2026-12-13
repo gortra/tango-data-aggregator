@@ -23,6 +23,7 @@ server = ["pytango"]
 gui = ["nicegui>=4,<5", "pytango"]
 analysis = ["xarray", "pandas", "dask[array]"]
 hdf5 = ["h5py"]
+docs = ["mkdocs-material"]
 tests = ["pytest"]
 
 [tool.setuptools.packages.find]

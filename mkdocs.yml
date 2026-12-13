@@ -1,0 +1,53 @@
+site_name: Tango Data Aggregator
+site_description: Record Tango attribute values during an experiment and read them back for analysis
+# Set site_url / repo_url after the Read the Docs project and git host are connected.
+# site_url: https://tango-data-aggregator.readthedocs.io
+# repo_url: https://github.com/<org>/tango-data-aggregator
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - search.suggest
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+markdown_extensions:
+  - admonition
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - tables
+  - toc:
+      permalink: true
+
+nav:
+  - Overview: index.md
+  - Installation: installation.md
+  - Recording a run: recording.md
+  - What gets recorded: storage.md
+  - Reading a recording: reading.md
+  - Reference: reference.md
+  - Development: development.md
+
+plugins:
+  - search
+
+extra:
+  social: []
