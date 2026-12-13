@@ -1,8 +1,8 @@
 site_name: Tango Data Aggregator
 site_description: Record Tango attribute values during an experiment and read them back for analysis
-# Set site_url / repo_url after the Read the Docs project and git host are connected.
-# site_url: https://tango-data-aggregator.readthedocs.io
-# repo_url: https://github.com/<org>/tango-data-aggregator
+site_url: https://tango-data-aggregator.readthedocs.io
+repo_url: https://github.com/gortra/tango-data-aggregator
+edit_uri: edit/main/docs/
 
 theme:
   name: material

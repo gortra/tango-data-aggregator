@@ -27,4 +27,4 @@ pip install -e '.[docs]'
 mkdocs serve
 ```
 
-The documentation sources live in `docs/`. Read the Docs builds from `.readthedocs.yaml` when the project is connected there.
+The documentation sources live in `docs/`. Read the Docs builds from `.readthedocs.yaml` and publishes at [tango-data-aggregator.readthedocs.io](https://tango-data-aggregator.readthedocs.io/).

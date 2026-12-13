@@ -23,7 +23,9 @@ If you plan to change the source code, use `pip install -e '.[server]'` instead,
 
 If you use conda, you can also install PyTango from conda-forge (`conda install -c conda-forge pytango`). This also gives you Jive and the other Tango tools. Then run `pip install '.[server]'` in that environment.
 
-## Building the documentation locally
+## Documentation
+
+The published docs are at [tango-data-aggregator.readthedocs.io](https://tango-data-aggregator.readthedocs.io/). To build them locally:
 
 ```bash
 pip install -e '.[docs]'

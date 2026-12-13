@@ -6,7 +6,7 @@ Tango Data Aggregator records values from a Tango control system during an exper
 operator ──> RunConfigurator ──> DataAggregator(s) ──> one folder of data files per run
 ```
 
-**Documentation** lives in [`docs/`](docs/index.md). Build it locally with `pip install '.[docs]'` and `mkdocs serve`. After the project is connected to Read the Docs, the same pages will be published there.
+The full documentation lives on [Read the Docs](https://tango-data-aggregator.readthedocs.io/).
 
 ## What this package provides
 
@@ -15,7 +15,7 @@ operator ──> RunConfigurator ──> DataAggregator(s) ──> one folder of
 - **Config page** (optional) — build the configuration file in the browser.
 - **Reader** — open a recorded run in Python (NumPy; optionally xarray, pandas, dask, HDF5).
 
-Several aggregators can belong to one configurator (for example one per machine with storage). See the [overview](docs/index.md) for how this fits into [Tango Controls](https://tango-controls.readthedocs.io/).
+Several aggregators can belong to one configurator (for example one per machine with storage). The [overview](https://tango-data-aggregator.readthedocs.io/) explains how this fits into [Tango Controls](https://tango-controls.readthedocs.io/).
 
 ## Installation
 
@@ -38,7 +38,7 @@ pip install '.[server]'
 
 Extras can be combined, for example `pip install '.[server,gui]'`. Use `pip install -e '.[server]'` when changing the source. Conda users can install PyTango from conda-forge first, then `pip install '.[server]'`.
 
-Details: [Installation](docs/installation.md).
+For the extras in more detail, and for building the documentation locally, see [Installation](https://tango-data-aggregator.readthedocs.io/en/latest/installation/).
 
 ## Quick start
 
@@ -53,7 +53,7 @@ Details: [Installation](docs/installation.md).
 3. Set `name_experiment`, `config_file`, and `polling_period` on the configurator.
 4. Call `InitializeNewRun()`, then `StartRecording()` / `StopRecording()`.
 
-Full walkthrough, configuration file format, and config page: [Recording a run](docs/recording.md).
+The full walkthrough — including the configuration file format and the config page — is under [Recording a run](https://tango-data-aggregator.readthedocs.io/en/latest/recording/).
 
 ## Reading a recording
 
@@ -66,7 +66,7 @@ run.info()
 temperature = run.get_array("temperature")   # needs '.[analysis]'
 ```
 
-More on selection, formats, and HDF5 export: [Reading a recording](docs/reading.md).
+How to select series, the other output formats, and HDF5 export are described under [Reading a recording](https://tango-data-aggregator.readthedocs.io/en/latest/reading/).
 
 ## Tests
 
@@ -75,7 +75,7 @@ pip install '.[tests,server,gui,analysis,hdf5]'
 pytest
 ```
 
-Docker integration test: `cd tests/integration && ./run.sh`. See [Development](docs/development.md).
+There is also a Docker integration test (`cd tests/integration && ./run.sh`). Both are covered in [Development](https://tango-data-aggregator.readthedocs.io/en/latest/development/).
 
 ## License
 
