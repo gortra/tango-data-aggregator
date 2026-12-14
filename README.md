@@ -60,13 +60,13 @@ The full walkthrough — including the configuration file format and the config 
 ```python
 from tangods_data_aggregator import list_runs, open_run, run_path
 
-list_runs("/data", "demo")
-run = open_run(run_path("/data", "demo", 3))
+list_runs("/data", "laser")
+run = open_run(run_path("/data", "laser", 3))
 run.info()
 temperature = run.get_array("temperature")   # needs '.[analysis]'
 ```
 
-How to select series, the other output formats, and HDF5 export are described under [Reading a recording](https://tango-data-aggregator.readthedocs.io/en/latest/reading/).
+Without a real recording, `python -m tangods_data_aggregator ./scratch` writes a small laser-style experiment (config file plus two mock runs) that you can open the same way. How to select series, the other output formats, and HDF5 export are described under [Reading a recording](https://tango-data-aggregator.readthedocs.io/en/latest/reading/).
 
 ## Tests
 

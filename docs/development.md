@@ -20,6 +20,14 @@ cd tests/integration
 
 More details, including how to keep the system running and look at it in Jive, are in `tests/integration/README.md`.
 
+## Synthetic demo runs
+
+```bash
+python -m tangods_data_aggregator ./scratch
+```
+
+This writes `scratch/laser.json` and two mock runs under `scratch/laser/`. See [Reading a recording](reading.md#synthetic-demo-runs).
+
 ## Documentation
 
 ```bash

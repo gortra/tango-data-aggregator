@@ -5,10 +5,25 @@ The package includes a reader. It opens all the stores of a run as one collectio
 ```python
 from tangods_data_aggregator import list_runs, open_run, run_path
 
-list_runs("/data", "demo")                   # [1, 2, 3]
-run = open_run(run_path("/data", "demo", 3))  # /data/demo/run_3, every store in it
+list_runs("/data", "laser")                   # [1, 2, 3]
+run = open_run(run_path("/data", "laser", 3))  # /data/laser/run_3, every store in it
 run.info()                                   # time window, settings, and every alias with its shape and sample count
 ```
+
+## Synthetic demo runs
+
+If you have no real recording yet, the package can write a small laser-style experiment for practice: a matching configuration file and two runs with run, polled, and pushed series (scalars, a spectrum, a small image, an enum shutter, and mixed sampling rates).
+
+```python
+from tangods_data_aggregator import open_run, run_path
+from tangods_data_aggregator.demo import write_laser_experiment
+
+write_laser_experiment("./scratch")   # ./scratch/laser.json and laser/run_1, run_2
+run = open_run(run_path("./scratch", "laser", 1))
+run.info()
+```
+
+A second write to the same folder fails if those run directories already exist. The same data can also be created from the shell with `python -m tangods_data_aggregator ./scratch`. The configuration is checked into the repository as `examples/laser.json`.
 
 ## Finding series
 

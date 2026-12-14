@@ -1,0 +1,20 @@
+{
+  "attributes_run": [
+    ["sample", "lab/sample/1", "name", "sys/aggregator/1"],
+    ["operator", "lab/meta/1", "operator", "sys/aggregator/1"],
+    ["setpoint", "lab/temp/1", "setpoint", "sys/aggregator/1"],
+    ["mode", "lab/sequencer/1", "mode", "sys/aggregator/1"]
+  ],
+  "attributes_poll": [
+    ["shutter", "lab/shutter/1", "state", "sys/aggregator/1"],
+    ["temperature", "lab/temp/1", "readback", "sys/aggregator/1"],
+    ["pressure", "lab/gauge/1", "pressure", "sys/aggregator/2"],
+    ["power", "lab/powermeter/1", "power", "sys/aggregator/2"]
+  ],
+  "attributes_push": [
+    ["delay", "lab/stage/1", "position", "sys/aggregator/1"],
+    ["diode", "lab/diode/1", "current", "sys/aggregator/1"],
+    ["spectrum", "lab/spectrometer/1", "spectrum", "sys/aggregator/2"],
+    ["image", "lab/camera/1", "image", "sys/aggregator/2"]
+  ]
+}
