@@ -8,6 +8,10 @@ is addressed by its alias, which is unique in a run; its ``attribute_id``
 ``select``, ``deselect``, and ``select_time`` return a new :class:`Run` and
 leave the original alone. Data is only read by the ``get_*`` methods.
 
+A file written by :meth:`Run.write_hdf5` opens the same way and needs no Zarr
+stores, only the ``hdf5`` extra. Named ``run_<N>.h5`` in the experiment
+directory, it is found by :func:`list_runs` and :func:`run_path` too.
+
 Time windows apply to the polled and pushed series. A run attribute has one
 sample, taken when recording started, and is kept whatever the window.
 
@@ -44,43 +48,58 @@ _POLL = KINDS["attributes_poll"]
 _PUSH = KINDS["attributes_push"]
 _GROUPS = {"data_run": (_RUN,), "data_recorded": (_POLL, _PUSH)}
 _RUN_DIRECTORY = re.compile(r"run_([1-9][0-9]*)")
+_RUN_FILE = re.compile(r"run_([1-9][0-9]*)\.h5")
 # Dimensions after time. A Tango image is (dim_y, dim_x).
 _AXES = {0: (), 1: ("x",), 2: ("y", "x")}
 
 
 def run_path(root: str | os.PathLike, experiment: str, run: int) -> str:
-    """The directory of one run: ``<root>/<experiment>/run_<run>``."""
+    """The directory of one run: ``<root>/<experiment>/run_<run>``.
+
+    If there is no such directory but an HDF5 file ``run_<run>.h5``, that file.
+    """
     check_experiment_name(experiment)
     if isinstance(run, bool) or not isinstance(run, (int, np.integer)) or run < 1:
         raise ValueError(f"run number must be an integer >= 1, got {run!r}")
-    return os.path.join(os.fspath(root), experiment, f"run_{int(run)}")
+    directory = os.path.join(os.fspath(root), experiment, f"run_{int(run)}")
+    if not os.path.isdir(directory) and os.path.isfile(f"{directory}.h5"):
+        return f"{directory}.h5"
+    return directory
 
 
 def list_runs(root: str | os.PathLike, experiment: str) -> list[int]:
-    """The run numbers present for one experiment, in ascending order."""
+    """The run numbers present for one experiment, in ascending order.
+
+    Counts the directories ``run_<N>`` and the HDF5 files ``run_<N>.h5``.
+    """
     check_experiment_name(experiment)
     directory = os.path.join(os.fspath(root), experiment)
     if not os.path.isdir(directory):
         raise FileNotFoundError(f"experiment directory does not exist: {directory}")
-    numbers = []
+    numbers = set()
     for name in os.listdir(directory):
-        match = _RUN_DIRECTORY.fullmatch(name)
-        if match and os.path.isdir(os.path.join(directory, name)):
-            numbers.append(int(match.group(1)))
+        path = os.path.join(directory, name)
+        for pattern, exists in ((_RUN_DIRECTORY, os.path.isdir), (_RUN_FILE, os.path.isfile)):
+            match = pattern.fullmatch(name)
+            if match and exists(path):
+                numbers.add(int(match.group(1)))
     return sorted(numbers)
 
 
 def open_run(path: str | os.PathLike, include: str = "*") -> Run:
-    """Open every ``*.zarr`` store in a run directory as one :class:`Run`.
+    """Open every ``*.zarr`` store in a run directory as one :class:`Run`, or
+    a file written by :meth:`Run.write_hdf5`.
 
     ``include`` is a glob on the store name, with or without ``.zarr``. An
     aggregator's device name works too: ``sys/aggregator/1`` is the store
     ``sys_aggregator_1.zarr``.
     """
     path = os.fspath(path)
+    pattern = include.replace("/", "_")
+    if os.path.isfile(path):
+        return _open_hdf5(path, pattern)
     if not os.path.isdir(path):
         raise FileNotFoundError(f"run directory does not exist: {path}")
-    pattern = include.replace("/", "_")
     names = sorted(
         name for name in os.listdir(path)
         if name.endswith(".zarr")
@@ -107,6 +126,63 @@ def open_run(path: str | os.PathLike, include: str = "*") -> Run:
     return Run(path, tuple(stores), series, None)
 
 
+def _open_hdf5(path: str, pattern: str) -> Run:
+    h5py = _optional("h5py", "hdf5")
+    # The file closes when the last series read from it is gone.
+    handle = h5py.File(path, "r")
+    attrs = _hdf5_attrs(handle)
+    _check_format(path, attrs.get("format_version"))
+    stores = tuple(
+        _Store(name, attrs) for name in attrs["stores"]
+        if fnmatch.fnmatchcase(name, pattern) or fnmatch.fnmatchcase(f"{name}.zarr", pattern)
+    )
+    if not stores:
+        raise FileNotFoundError(f"no store matching {pattern!r} in {path}")
+    names = {store.name for store in stores}
+    series = {}
+    for group_name, kinds in _GROUPS.items():
+        for alias, source in handle.get(group_name, {}).items():
+            group = _Hdf5Group(h5py, source)
+            if group.attrs["store"] in names:
+                series[alias] = _make_series(alias, group, kinds, group.attrs["store"])
+    window = (attrs.get("window_start"), attrs.get("window_stop"))
+    return Run(path, stores, series, None if window == (None, None) else window)
+
+
+def _hdf5_attrs(source) -> dict:
+    """The attributes as Python values, the way Zarr gives them."""
+    return {
+        key: value.tolist() if isinstance(value, (np.ndarray, np.generic)) else value
+        for key, value in source.attrs.items()
+    }
+
+
+class _Hdf5Group(dict):
+    """One series of an HDF5 file, with what the reader uses of a Zarr group."""
+
+    def __init__(self, h5py, source):
+        super().__init__({name: _Hdf5Array(h5py, source[name]) for name in ("data", "timestamp", "quality")})
+        self.attrs = _hdf5_attrs(source)
+
+
+class _Hdf5Array:
+    """One HDF5 dataset, with what the reader uses of a Zarr array."""
+
+    def __init__(self, h5py, dataset):
+        self._string = h5py.check_string_dtype(dataset.dtype) is not None
+        self._dataset = dataset.asstr() if self._string else dataset
+        self.dtype = np.dtypes.StringDType() if self._string else dataset.dtype
+        self.shape = dataset.shape
+        self.ndim = dataset.ndim
+        self.chunks = dataset.chunks or tuple(max(1, n) for n in dataset.shape)
+
+    def __getitem__(self, rows) -> np.ndarray:
+        data = self._dataset[rows]
+        return data.astype(self.dtype) if self._string else data
+
+    get_orthogonal_selection = __getitem__
+
+
 @dataclass(frozen=True)
 class _Store:
     name: str
@@ -119,7 +195,7 @@ class _Series:
     attribute_id: str
     kind: str
     store: str
-    group: zarr.Group
+    group: zarr.Group | _Hdf5Group
 
     def length(self) -> int:
         group = self.group
@@ -385,7 +461,6 @@ class Run:
         h5py = _optional("h5py", "hdf5")
         path = os.fspath(path)
         with h5py.File(path, "w" if overwrite else "w-") as handle:
-            handle.attrs["format_version"] = FORMAT_VERSIONS[-1]
             for key in ("name_experiment", "run_number", "poll_period"):
                 value = self._stores[0].attrs.get(key)
                 if value is not None:
@@ -409,10 +484,14 @@ class Run:
                 group.attrs["store"] = item.store
                 rows, times = self._rows(item)
                 _copy_hdf5(h5py, group, item.group, rows, times, compression)
+            # Last, so that the reader refuses an export that was interrupted.
+            handle.attrs["format_version"] = FORMAT_VERSIONS[-1]
 
     # Internals
 
     def _dask(self, item: _Series, rows):
+        if isinstance(item.group, _Hdf5Group):
+            raise ValueError("dask arrays need the Zarr stores; an HDF5 file is read with get_numpy")
         da = _optional("dask.array")
         return da.from_zarr(item.group["data"])[rows]
 
@@ -450,7 +529,8 @@ def _check_format(path: str, version) -> None:
     if version is None:
         raise ValueError(
             f"{path} has no format_version. It was written by an aggregator older "
-            "than this reader, which is not supported."
+            "than this reader, which is not supported, or it is an HDF5 file that "
+            "write_hdf5 did not write or did not finish."
         )
     if version not in FORMAT_VERSIONS:
         raise ValueError(
@@ -474,10 +554,14 @@ def _read_series(root: zarr.Group, store: str):
         for alias, group in sorted(root[group_name].groups()):
             if "data" not in group or "timestamp" not in group or "quality" not in group:
                 continue
-            kind = group.attrs.get("attribute_type")
-            if kind not in kinds:
-                kind = kinds[0]
-            yield _Series(alias, group.attrs.get("attribute_id", ""), kind, store, group)
+            yield _make_series(alias, group, kinds, store)
+
+
+def _make_series(alias: str, group, kinds, store: str) -> _Series:
+    kind = group.attrs.get("attribute_type")
+    if kind not in kinds:
+        kind = kinds[0]
+    return _Series(alias, group.attrs.get("attribute_id", ""), kind, store, group)
 
 
 def _patterns(pattern) -> tuple[str, ...]:

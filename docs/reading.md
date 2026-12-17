@@ -1,6 +1,6 @@
 # Reading a recording
 
-The package includes a reader. It opens all the stores of a run as one collection, so you don't need to know which aggregator recorded which series: every series is found by its alias. The plain install (`pip install .`) is enough to read into NumPy. For xarray, pandas, and dask, install the `analysis` extra; for HDF5 export, the `hdf5` extra.
+The package includes a reader. It opens all the stores of a run as one collection, so you don't need to know which aggregator recorded which series: every series is found by its alias. The plain install (`pip install .`) is enough to read into NumPy. For xarray, pandas, and dask, install the `analysis` extra; for writing and reading HDF5 files, the `hdf5` extra.
 
 ```python
 from tangods_data_aggregator import list_runs, open_run, run_path
@@ -69,6 +69,22 @@ Some details:
 
 `run.write_hdf5("run_3.h5")` writes the selected series and time window to one HDF5 file with the same groups as the Zarr stores (`data_run/<alias>/` and `data_recorded/<alias>/`, each with `data`, `timestamp`, and `quality`). The run information is kept as attributes. It needs the `hdf5` extra.
 
+## Reading an HDF5 file
+
+A file written by `write_hdf5` opens like a recorded run. The Zarr stores are not needed, so you can copy just the file to another computer. Install this package there with `pip install '.[hdf5]'`; no Tango installation is required.
+
+```python
+run = open_run("run_3.h5")
+run.info()
+data, timestamp, quality = run.get_numpy("temperature")
+```
+
+- `info`, `run_values`, `select`, `deselect`, and `select_time` work as they do for the stores.
+- If the file holds only a time window of the run, `run.info()` shows that window.
+- Name the files `run_<N>.h5` and put them in a folder named after the experiment, and `list_runs` and `run_path` find them too. If a run is there both as a folder and as a file, the folder is used.
+- `get_numpy` is the way to get the data. Dask arrays (`get_dask_array` and `lazy=True`) are only available from the Zarr stores.
+- Other HDF5 files, and exports that were interrupted, are refused.
+
 ## Format version
 
-Each store carries a `format_version`. The reader refuses a store whose version it does not know and asks you to update the package. Recordings of the earlier HDF5-based aggregator are not supported.
+Each store carries a `format_version`. The reader refuses a store whose version it does not know and asks you to update the package. HDF5 files carry the same number. Recordings of the earlier HDF5-based aggregator are not supported.

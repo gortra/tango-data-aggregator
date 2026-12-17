@@ -33,7 +33,7 @@ pip install '.[server]'
 | `pip install '.[server]'` | device servers (PyTango) |
 | `pip install '.[gui]'` | config page (NiceGUI, PyTango) |
 | `pip install '.[analysis]'` | xarray, pandas, dask |
-| `pip install '.[hdf5]'` | HDF5 export |
+| `pip install '.[hdf5]'` | HDF5 export, and reading such files |
 | `pip install '.[docs]'` | MkDocs Material |
 
 Extras can be combined, for example `pip install '.[server,gui]'`. Use `pip install -e '.[server]'` when changing the source. Conda users can install PyTango from conda-forge first, then `pip install '.[server]'`.

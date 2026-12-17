@@ -14,7 +14,7 @@ pip install '.[server]'
 | `pip install '.[server]'` | running the device servers | PyTango (the Python interface to Tango) |
 | `pip install '.[gui]'` | the config page | NiceGUI and PyTango |
 | `pip install '.[analysis]'` | reading into xarray, pandas, or dask | xarray, pandas, and dask |
-| `pip install '.[hdf5]'` | exporting a run to HDF5 | h5py |
+| `pip install '.[hdf5]'` | exporting a run to HDF5, and reading such a file | h5py |
 | `pip install '.[docs]'` | building this documentation | MkDocs Material |
 
 Extras can be combined, for example `pip install '.[server,gui]'`. The device servers and the config page need access to a Tango database (through `TANGO_HOST`); reading a recording does not.

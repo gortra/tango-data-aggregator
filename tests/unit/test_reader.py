@@ -439,6 +439,117 @@ def test_write_hdf5_does_not_overwrite_by_default(run_dir, tmp_path):
     run.write_hdf5(target, overwrite=True, compression=None)
 
 
+def _same(first, second):
+    """Both runs give the same series, values, types, and settings."""
+    assert first.aliases == second.aliases
+    for alias in first.aliases:
+        assert first.attribute_id(alias) == second.attribute_id(alias)
+        for a, b in zip(first.get_numpy(alias), second.get_numpy(alias)):
+            assert a.dtype == b.dtype
+            np.testing.assert_array_equal(a, b)
+    for name in ("stores", "experiment", "run_number", "poll_period", "time_start", "time_stop", "window",
+                 "run_aliases", "polled_aliases", "pushed_aliases"):
+        assert getattr(first, name) == getattr(second, name), name
+
+
+@pytest.fixture
+def exported(run_dir, tmp_path):
+    """The run as an HDF5 file on another host, where the stores are not."""
+    pytest.importorskip("h5py")
+    target = tmp_path / "elsewhere" / "demo" / "run_4.h5"
+    target.parent.mkdir(parents=True)
+    tda.open_run(run_dir).write_hdf5(target)
+    return target
+
+
+def test_hdf5_reads_like_the_stores(run_dir, exported, capsys):
+    stores, file = tda.open_run(run_dir), tda.open_run(exported)
+    _same(stores, file)
+    assert str(file.run_values()) == str(stores.run_values())
+    stores.info()
+    expected = capsys.readouterr().out.replace(str(run_dir), str(exported))
+    file.info()
+    assert capsys.readouterr().out == expected
+
+
+def test_hdf5_selections(run_dir, exported):
+    def narrow(run):
+        return run.select(["current", "message", "image"]).deselect("image").select_time(101.0, 105.0)
+
+    _same(narrow(tda.open_run(run_dir)), narrow(tda.open_run(exported)))
+    part = tda.open_run(exported, include="sys/aggregator/2")
+    assert part.aliases == tda.open_run(run_dir, include="sys/aggregator/2").aliases
+    assert part.stores == ["sys_aggregator_2"]
+    with pytest.raises(FileNotFoundError):
+        tda.open_run(exported, include="other")
+
+
+def test_hdf5_is_listed_like_a_run(run_dir, exported, tmp_path):
+    root = tmp_path / "elsewhere"
+    assert tda.list_runs(root, "demo") == [4]
+    assert tda.run_path(root, "demo", 4) == str(exported)
+    # With both present, the stores are the original.
+    (root / "demo" / "run_4").mkdir()
+    assert tda.list_runs(root, "demo") == [4]
+    assert tda.run_path(root, "demo", 4) == str(root / "demo" / "run_4")
+
+
+def test_hdf5_keeps_the_time_window(run_dir, tmp_path):
+    pytest.importorskip("h5py")
+    part = tda.open_run(run_dir).select_time(102.0, 106.0)
+    part.write_hdf5(tmp_path / "part.h5")
+    _same(part, tda.open_run(tmp_path / "part.h5"))
+    # A file can be narrowed and exported again.
+    smaller = tda.open_run(tmp_path / "part.h5").select_time(None, 104.0)
+    smaller.write_hdf5(tmp_path / "smaller.h5")
+    _same(smaller, tda.open_run(tmp_path / "smaller.h5"))
+
+
+def test_hdf5_without_samples_in_the_window(run_dir, tmp_path):
+    pytest.importorskip("h5py")
+    tda.open_run(run_dir).select_time(500.0).write_hdf5(tmp_path / "empty.h5")
+    run = tda.open_run(tmp_path / "empty.h5")
+    assert len(run.get_numpy("message")[0]) == 0
+    assert run.get_numpy("image")[0].shape == (0, 2, 3)
+
+
+def test_hdf5_unsorted_rows(tmp_path):
+    pytest.importorskip("h5py")
+    directory = tmp_path / "run_1"
+    directory.mkdir()
+    store = _write(directory, "agg", run_number=1)
+    store.append_recorded("x", "d/x", "poll_attribute", [(i, t) for i, t in enumerate([1.0, 9.0, 2.0, 3.0])])
+    store.append_recorded("s", "d/s", "poll_attribute", [(str(i), t) for i, t in enumerate([1.0, 9.0, 2.0, 3.0])])
+    store.close(99.0)
+    run = tda.open_run(directory)
+    run.write_hdf5(tmp_path / "run_1.h5")
+    file = tda.open_run(tmp_path / "run_1.h5").select_time(0.0, 5.0)
+    assert file.get_numpy("x")[0].tolist() == [0, 2, 3]
+    _same(run.select_time(0.0, 5.0), file)
+
+
+def test_hdf5_refuses_foreign_and_unfinished_files(run_dir, tmp_path, monkeypatch):
+    h5py = pytest.importorskip("h5py")
+    with h5py.File(tmp_path / "foreign.h5", "w") as handle:
+        handle["x"] = [1, 2]
+    with pytest.raises(ValueError, match="no format_version"):
+        tda.open_run(tmp_path / "foreign.h5")
+
+    def broken(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("tangods_data_aggregator.reader._copy_hdf5", broken)
+    with pytest.raises(OSError):
+        tda.open_run(run_dir).write_hdf5(tmp_path / "unfinished.h5")
+    with pytest.raises(ValueError, match="did not finish"):
+        tda.open_run(tmp_path / "unfinished.h5")
+
+
+def test_hdf5_has_no_dask_arrays(exported):
+    with pytest.raises(ValueError, match="get_numpy"):
+        tda.open_run(exported).get_dask_array("image")
+
+
 def test_info_lists_the_run(run_dir, capsys):
     tda.open_run(run_dir).select_time(101.0).info()
     text = capsys.readouterr().out
