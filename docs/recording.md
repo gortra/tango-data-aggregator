@@ -31,6 +31,8 @@ Set three attributes on the configurator. They are remembered across restarts.
 2. `StartRecording()` starts all aggregators.
 3. `StopRecording()` stops them and closes the files.
 
+While recording, the configurator's state is `RUNNING`. If it turns to `ALARM`, an aggregator is not recording as it should, and the status says which one and why.
+
 You can stop and start again within the same run; the new data is added to the same files. To begin a new run, call `InitializeNewRun()` again.
 
 If something goes wrong while loading, applying, starting, or stopping, see [Step by step, and when something goes wrong](reference.md#step-by-step-and-when-something-goes-wrong).
@@ -59,7 +61,7 @@ The configuration file is a JSON file with three lists. Each entry has four part
 - `attributes_poll` are read every polling period, directly from the device.
 - `attributes_push` are recorded whenever the device sends a change event. The attribute must be set up to send those events, either through change thresholds in its configuration or by the device itself. An attribute that cannot be subscribed to is skipped, and the aggregator's status names it.
 
-Each alias may appear only once in the whole file, because it is how you find a series after the run. Every aggregator named in the file must be listed in the configurator's `allowed_aggregators`. This example is also the file used by the integration test, `tests/integration/run.json`.
+Each alias may appear only once in the whole file, because it is how you find a series after the run. Every aggregator named in the file must be listed in the configurator's `allowed_aggregators`.
 
 ### The config page
 

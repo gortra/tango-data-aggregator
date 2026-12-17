@@ -16,10 +16,12 @@ if compose exec -T configurator sh -c 'test -d /data'; then
     echo "configurator can see /data; the run directory has to stay on the aggregator" >&2
     exit 1
 fi
-if ! compose exec -T aggregator sh -c 'test -d /data/demo'; then
-    echo "aggregator is missing /data/demo" >&2
-    exit 1
-fi
+for service in aggregator aggregator2; do
+    if ! compose exec -T "$service" sh -c 'test -d /data/demo'; then
+        echo "$service is missing /data/demo" >&2
+        exit 1
+    fi
+done
 
 set +e
 compose --profile check run --rm --no-deps client

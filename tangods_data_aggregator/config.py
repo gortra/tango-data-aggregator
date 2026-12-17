@@ -36,6 +36,8 @@ class Assignment:
     attributes_run: tuple[AttributeRef, ...]
     attributes_poll: tuple[AttributeRef, ...]
     attributes_push: tuple[AttributeRef, ...]
+    # Device name of the configurator that sent it, so it recognises its own runs.
+    configurator: str = ""
 
     def section(self, name: str) -> tuple[AttributeRef, ...]:
         return getattr(self, name)
@@ -45,6 +47,7 @@ class Assignment:
             "experiment": self.experiment,
             "run_number": self.run_number,
             "polling_period": self.polling_period,
+            "configurator": self.configurator,
         }
         for name in SECTIONS:
             payload[name] = [item.as_row() for item in self.section(name)]
@@ -143,6 +146,7 @@ def make_assignment(
     run_number: int,
     polling_period: float,
     sections: dict[str, tuple[AttributeRef, ...]],
+    configurator: str = "",
 ) -> Assignment:
     check_experiment_name(experiment)
     _check_run_number(run_number)
@@ -163,6 +167,7 @@ def make_assignment(
         experiment=experiment,
         run_number=run_number,
         polling_period=float(polling_period),
+        configurator=configurator,
         **values,
     )
 
@@ -190,6 +195,7 @@ def assignment_from_mapping(data: dict) -> Assignment:
         data["run_number"],
         data["polling_period"],
         sections,
+        str(data.get("configurator", "")),
     )
 
 

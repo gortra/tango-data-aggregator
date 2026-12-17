@@ -76,6 +76,8 @@ class DataAggregator(ts.Device):
         self._stop = asyncio.Event()
         self._task = None
         self._store_path = ""
+        self._recording = False
+        self._run_error = ""
         self._ready = False
 
         try:
@@ -167,6 +169,23 @@ class DataAggregator(ts.Device):
     async def pending_size(self):
         return self._pending_bytes / (1024 ** 2)
 
+    @ts.attribute(label="Recording", dtype=bool, doc="The store is open and values are being collected")
+    async def recording(self):
+        return self._recording
+
+    @ts.attribute(
+        label="Run error",
+        dtype=str,
+        doc="Why the recording failed or lost samples; empty if it did not. Cleared by Start",
+    )
+    async def run_error(self):
+        return self._run_error
+
+    def _report_error(self, text):
+        # The first error is the one that explains the others.
+        if not self._run_error:
+            self._run_error = text
+
     @ts.command(fisallowed=is_start_allowed)
     async def Start(self):
         if self._assignment is None:
@@ -175,6 +194,7 @@ class DataAggregator(ts.Device):
             raise RuntimeError("already recording")
         self._stop = asyncio.Event()
         self._discarded = []
+        self._run_error = ""
         self._task = asyncio.create_task(self._run())
         self._task.add_done_callback(self._on_task_done)
         self.set_state(tango.DevState.RUNNING)
@@ -191,6 +211,8 @@ class DataAggregator(ts.Device):
             exc = task.exception()
         except asyncio.CancelledError:
             return
+        if exc is not None:
+            self._report_error(str(exc) or repr(exc))
         if exc is not None and self.get_state() == tango.DevState.RUNNING:
             self.error_stream(f"recording failed: {exc}")
             self.set_state(tango.DevState.FAULT)
@@ -215,6 +237,7 @@ class DataAggregator(ts.Device):
             except (asyncio.CancelledError, Exception):
                 pass
             self._task = None
+            self._report_error("stop timed out")
             self.set_state(tango.DevState.FAULT)
             self.set_status("stop timed out")
             return
@@ -255,6 +278,7 @@ class DataAggregator(ts.Device):
             self._wake = asyncio.Event()
             self._write_problems = []
             self._writer_task = asyncio.create_task(self._writer(store))
+            self._recording = True
             deadline = time.monotonic()
             while not self._stop.is_set():
                 started = time.monotonic()
@@ -360,7 +384,6 @@ class DataAggregator(ts.Device):
     async def _cycle(self):
         problems = []
         batches = []
-        fullest = 0
         polled = [source for source in self._sources if source.kind == KINDS["attributes_poll"]]
         readings = await asyncio.gather(
             *(_wait(source.proxy.read_attribute(source.spec.attribute)) for source in polled),
@@ -374,6 +397,18 @@ class DataAggregator(ts.Device):
             except (tango.DevFailed, ValueError) as err:
                 self.debug_stream(f"{source.spec.full_name}: {err}")
                 problems.append(source.spec.alias)
+        batches.extend(await self._take_events(problems))
+        await self._append(batches, problems)
+        if self._store is not None:
+            self._pending_bytes = self._store.pending_bytes()
+            if self._store.has_full_chunk():
+                self._wake.set()
+        return problems
+
+    async def _take_events(self, problems):
+        """Empty the push-event queues into ``(source, samples)`` batches."""
+        batches = []
+        fullest = 0
         for source in self._sources:
             if source.kind != KINDS["attributes_push"] or source.event_id is None:
                 continue
@@ -397,7 +432,9 @@ class DataAggregator(ts.Device):
             if samples:
                 batches.append((source, samples))
         self._n_buffer_current = fullest
+        return batches
 
+    async def _append(self, batches, problems):
         def write_all():
             errors = []
             for source, samples in batches:
@@ -415,11 +452,6 @@ class DataAggregator(ts.Device):
             for message in await asyncio.to_thread(write_all):
                 self.error_stream(message)
                 problems.append(message.split(":", 1)[0])
-        if self._store is not None:
-            self._pending_bytes = self._store.pending_bytes()
-            if self._store.has_full_chunk():
-                self._wake.set()
-        return problems
 
     async def _writer(self, store):
         """Write to disk beside the poll loop: full chunks as soon as they
@@ -444,6 +476,7 @@ class DataAggregator(ts.Device):
             for message in messages:
                 self.error_stream(message)
                 self._write_problems.append(message.split(":", 1)[0])
+                self._report_error(message)
             self._pending_bytes = store.pending_bytes()
             await self._update_file_size()
 
@@ -453,6 +486,15 @@ class DataAggregator(ts.Device):
             self._file_size = await asyncio.to_thread(store.nbytes) / (1024 ** 2)
 
     async def _shutdown(self):
+        self._recording = False
+        if self._store is not None:
+            # Events since the last round are still queued, and unsubscribing
+            # discards them.
+            try:
+                problems = []
+                await self._append(await self._take_events(problems), problems)
+            except Exception as err:
+                self.error_stream(f"last push events: {err}")
         for source in self._sources:
             if source.event_id is None or source.proxy is None:
                 continue
@@ -475,6 +517,7 @@ class DataAggregator(ts.Device):
         if store is not None:
             for message in await asyncio.to_thread(store.close, time.time()):
                 self.error_stream(message)
+                self._report_error(message)
             self._file_size = await asyncio.to_thread(store.nbytes) / (1024 ** 2)
             self._pending_bytes = 0
             self._store = None
@@ -490,6 +533,8 @@ class DataAggregator(ts.Device):
         current = list(dict.fromkeys(problems))
         if current:
             text += f". Problem: {current}"
+        if self._run_error:
+            text += f". Samples lost: {self._run_error}"
         return text
 
 

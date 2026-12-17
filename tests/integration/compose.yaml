@@ -151,6 +151,38 @@ services:
       retries: 30
     restart: unless-stopped
 
+  aggregator2:
+    build: *da-build
+    image: tango-da-test:latest
+    platform: linux/x86_64
+    hostname: aggregator2
+    networks: [tango-da-test]
+    environment:
+      TANGO_HOST: tango-db:12000
+    volumes:
+      - rundata:/data
+    depends_on:
+      load-config:
+        condition: service_completed_successfully
+      prepare-data:
+        condition: service_completed_successfully
+      tangotest:
+        condition: service_healthy
+    entrypoint: ["python", "-m", "tangods_data_aggregator.DataAggregator"]
+    command:
+      - aggregator2
+      - -ORBendPoint
+      - giop:tcp::45450
+      - -ORBendPointPublish
+      - giop:tcp:aggregator2:45450
+    healthcheck:
+      test: ["CMD", "python", "-c", "import tango; tango.DeviceProxy('sys/aggregator/2').ping()"]
+      start_period: 20s
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
   configurator:
     build: *da-build
     image: tango-da-test:latest
@@ -165,6 +197,8 @@ services:
       load-config:
         condition: service_completed_successfully
       aggregator:
+        condition: service_healthy
+      aggregator2:
         condition: service_healthy
     entrypoint: ["python", "-m", "tangods_data_aggregator.RunConfigurator"]
     command:

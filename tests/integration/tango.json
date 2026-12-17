@@ -25,6 +25,15 @@
             }
           }
         }
+      },
+      "aggregator2": {
+        "DataAggregator": {
+          "sys/aggregator/2": {
+            "properties": {
+              "root_directory": ["/data"]
+            }
+          }
+        }
       }
     },
     "RunConfigurator": {
@@ -33,7 +42,7 @@
           "sys/configurator/1": {
             "properties": {
               "allowed_experiments": ["demo"],
-              "allowed_aggregators": ["sys/aggregator/1"]
+              "allowed_aggregators": ["sys/aggregator/1", "sys/aggregator/2"]
             }
           }
         }

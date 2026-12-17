@@ -11,7 +11,7 @@ The unit tests in `tests/unit` start the devices without a Tango database and re
 
 ## Integration test (Docker)
 
-The integration test starts a complete small Tango system in Docker: a database, a TangoTest device, a configurator, and an aggregator. It records a few seconds of data, checks the result, and then starts a second run.
+The integration test starts a complete small Tango system in Docker: a database, a TangoTest device, a configurator, and two aggregators. It records a few seconds of data and checks the result. It then checks what happens when the configurator is killed during a run, when an aggregator stops on its own, and when an aggregator is still recording as a new run begins.
 
 ```bash
 cd tests/integration
